@@ -1,0 +1,22 @@
+name: Test with Rattle
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  integration:
+    # Dispatch on a disposable runner with Rattle and Bazel's repository cache prepared.
+    runs-on: [self-hosted, linux, x64, coil-rattle]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Check compiler
+        run: |
+          test -x "${COIL_RATTLE:?set COIL_RATTLE on the runner}/rattle/build/rattle" || {
+            echo 'Bootstrap Rattle before running the integration suite.' >&2
+            exit 1
+          }
+      - run: cargo test --locked -- --ignored --test-threads=1 --nocapture
