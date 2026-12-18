@@ -4,6 +4,7 @@ mod graph;
 mod lock;
 mod manifest;
 mod offline;
+mod registry;
 mod resolve;
 mod store;
 
@@ -201,7 +202,7 @@ fn execute(cli: Cli) -> Result<ExitCode> {
     );
     if !dry_run {
         plan.check_local(&root)?;
-        store.publish()?;
+        store.publish(&plan)?;
         if changed {
             plan.write(&root).context("cannot write Coil.lock")?;
         }

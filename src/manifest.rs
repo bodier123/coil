@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use semver::Version;
+use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::git::{self, Reference};
@@ -18,6 +18,8 @@ pub struct Manifest {
     pub dependencies: BTreeMap<String, Request>,
     #[serde(default)]
     pub patch: BTreeMap<String, Request>,
+    #[serde(default)]
+    pub registries: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -51,7 +53,7 @@ pub enum Kind {
     Lib,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub package: Option<String>,
@@ -61,6 +63,8 @@ pub struct Request {
     pub tag: Option<String>,
     pub rev: Option<String>,
     pub subdir: Option<String>,
+    pub version: Option<VersionReq>,
+    pub registry: Option<String>,
 }
 
 pub fn parse<T: DeserializeOwned>(text: &str, path: &Path) -> Result<T> {
@@ -115,6 +119,7 @@ impl Package {
 pub enum Spec<'a> {
     Path(&'a str),
     Git(Reference, &'a str),
+    Registry(&'a str, &'a VersionReq),
 }
 
 impl Request {
@@ -148,6 +153,25 @@ impl Request {
             }
             _ => anyhow::bail!("choose only one of 'rev', 'branch' and 'tag'"),
         };
+        if self.registry.is_some() || self.version.is_some() {
+            let name = self
+                .registry
+                .as_deref()
+                .context("'version' requires an explicit 'registry'")?;
+            let version = self
+                .version
+                .as_ref()
+                .context("'registry' requires a 'version' range")?;
+            check_name(name)?;
+            ensure!(
+                self.path.is_none()
+                    && self.git.is_none()
+                    && reference == "HEAD"
+                    && self.subdir.is_none(),
+                "a registry dependency cannot specify a Git source or path"
+            );
+            return Ok(Spec::Registry(name, version));
+        }
         match (&self.path, &self.git) {
             (Some(path), None) => {
                 ensure!(
@@ -172,12 +196,14 @@ impl Request {
                     subdir,
                 ))
             }
-            _ => anyhow::bail!("expected exactly one of 'path' or 'git'"),
+            _ => anyhow::bail!("expected a path, Git URL or version and registry"),
         }
     }
 
     pub fn reason(&self) -> String {
-        if let Some(path) = &self.path {
+        if let (Some(registry), Some(version)) = (&self.registry, &self.version) {
+            format!("{version} from {registry}")
+        } else if let Some(path) = &self.path {
             path.clone()
         } else if let Some(tag) = &self.tag {
             format!("tag {tag}")
@@ -194,6 +220,14 @@ impl Manifest {
         let path = dir.join("Coil.toml");
         let text = read_file(&path)?;
         let manifest: Self = parse(&text, &path)?;
+        for (name, dir) in &manifest.registries {
+            check_name(name)?;
+            ensure!(
+                relative(".", dir)? == *dir,
+                "{} [registries] expected a project-relative directory for {name}",
+                path.display()
+            );
+        }
         if let Some(pin) = &manifest.toolchain {
             ensure!(
                 valid_hex(&pin.rattle, 40),

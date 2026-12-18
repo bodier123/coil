@@ -15,12 +15,14 @@ use std::path::PathBuf;
 pub enum Source {
     Path(String),
     Git { pin: Pin, subdir: String },
+    Registry(crate::registry::Pin),
 }
 
 impl fmt::Display for Source {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Path(path) => write!(f, "{path}"),
+            Self::Registry(pin) => write!(f, "registry {}", pin.registry),
             Self::Git { pin, subdir } => {
                 write!(
                     f,
@@ -44,6 +46,7 @@ impl Source {
             return Ok(Self::Path(relative(".", path)?));
         }
         match self {
+            Self::Registry(_) => anyhow::bail!("registry packages cannot depend on paths"),
             Self::Path(base) => Ok(Self::Path(relative(base, path)?)),
             Self::Git { pin, subdir } => Ok(Self::Git {
                 pin: pin.clone(),
@@ -55,6 +58,7 @@ impl Source {
     pub fn directory(&self, store: &Store<'_>) -> Result<PathBuf> {
         match self {
             Self::Path(path) => directory(store.root, path),
+            Self::Registry(pin) => store.archive_dir(pin),
             Self::Git { pin, subdir } => directory(store.path(&pin.key()), subdir),
         }
     }
@@ -62,6 +66,7 @@ impl Source {
     fn validate(&self) -> Result<()> {
         let path = match self {
             Self::Path(path) => path,
+            Self::Registry(pin) => return pin.validate(),
             Self::Git { pin, subdir } => {
                 pin.validate()?;
                 subdir
@@ -72,7 +77,7 @@ impl Source {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Edge {
     pub to: String,
@@ -86,7 +91,7 @@ impl Edge {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
     pub package: Package,
@@ -116,7 +121,7 @@ impl fmt::Display for Node {
 }
 
 /// Each Rattle program has its own namespace. Only the keys here are crate names.
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Program {
     pub root: String,
@@ -178,6 +183,8 @@ impl Program {
                 Spec::Path(path) => {
                     node.source.relative(path, edge.patch.is_some())? == target.source
                 }
+                Spec::Registry(registry, req) => matches!(&target.source, Source::Registry(pin)
+                    if pin.registry == registry && req.matches(&target.package.version)),
                 Spec::Git(git, dir) => matches!(&target.source, Source::Git { pin, subdir }
                     if git.url == pin.url && dir == subdir &&
                     (!valid_hex(&git.reference, 40) || git.reference == pin.commit)),

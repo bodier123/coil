@@ -110,8 +110,13 @@ impl Lock {
         }
         if let Some(name) = update {
             ensure!(
-                !refresh.is_empty(),
-                "no moving Git dependency named '{name}' in Coil.lock"
+                !refresh.is_empty()
+                    || self
+                        .programs
+                        .values()
+                        .flat_map(|p| p.crates.values())
+                        .any(|n| n.package.name == name && matches!(n.source, Source::Registry(_))),
+                "no moving Git or registry dependency named '{name}' in Coil.lock"
             );
         }
         for key in refresh {
@@ -122,13 +127,21 @@ impl Lock {
 
     /// Queries only need the lock and mutable manifests, even before the first fetch.
     pub fn check_local(&self, root: &Path) -> Result<()> {
-        let patches = Manifest::read(root)?.patch;
+        let project = Manifest::read(root)?;
+        let patches = project.patch;
         for program in self.programs.values() {
             for node in program.crates.values() {
+                if let Source::Registry(pin) = &node.source {
+                    ensure!(
+                        project.registries.get(&pin.registry) == Some(&pin.path),
+                        "Coil.lock is stale for registry '{}'",
+                        pin.registry
+                    );
+                }
                 if let Source::Path(dir) = &node.source {
                     let manifest = Manifest::read(&directory(root, dir)?)?;
                     ensure!(
-                        dir == "." || manifest.patch.is_empty(),
+                        dir == "." || (manifest.patch.is_empty() && manifest.registries.is_empty()),
                         "[patch] is only allowed at the project root ({dir})"
                     );
                     ensure!(

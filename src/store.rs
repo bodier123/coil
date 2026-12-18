@@ -7,7 +7,10 @@ use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
-use crate::manifest::{directory, read_file, relative};
+use crate::graph::{Node, Source};
+use crate::lock::Lock;
+use crate::manifest::{Manifest, directory, read_file, relative};
+use crate::registry::{Archive, Pin};
 
 const OWNER: &str = "rattle-coil v1\n";
 pub const MAX_FILES: usize = 32_768;
@@ -69,6 +72,7 @@ pub struct Store<'a> {
     pub root: &'a Path,
     pub offline: bool,
     trees: BTreeMap<String, (String, Tree)>,
+    archives: BTreeMap<String, Archive>,
 }
 
 impl<'a> Store<'a> {
@@ -77,6 +81,7 @@ impl<'a> Store<'a> {
             root,
             offline,
             trees: BTreeMap::new(),
+            archives: BTreeMap::new(),
         }
     }
 
@@ -123,8 +128,48 @@ impl<'a> Store<'a> {
         Ok(digest)
     }
 
-    pub fn publish(&self) -> Result<()> {
+    pub fn archive_dir(&self, pin: &Pin) -> Result<PathBuf> {
+        Ok(self
+            .archives
+            .get(&pin.key())
+            .context("archive has not been fetched")?
+            .dir
+            .path()
+            .to_owned())
+    }
+
+    pub fn unpack(&mut self, node: &Node, pin: &Pin) -> Result<()> {
+        let key = pin.key();
+        if !self.archives.contains_key(&key) {
+            let archive = Archive::open(self.root, pin, &node.package)
+                .with_context(|| format!("fetching {node}"))?;
+            self.archives.insert(key, archive);
+        }
+        let manifest = Manifest::read(&self.archive_dir(pin)?)?;
+        ensure!(
+            manifest.patch.is_empty() && manifest.registries.is_empty() && node.matches(&manifest),
+            "archive manifest for {node} disagrees with the registry metadata"
+        );
+        Ok(())
+    }
+
+    pub fn publish(&self, plan: &Lock) -> Result<()> {
+        for (key, archive) in &self.archives {
+            archive.publish(self.root, key)?;
+        }
+        let active: std::collections::BTreeSet<_> = plan
+            .programs
+            .values()
+            .flat_map(|program| program.crates.values())
+            .filter_map(|node| match &node.source {
+                Source::Git { pin, .. } => Some(pin.key()),
+                _ => None,
+            })
+            .collect();
         for (key, (checksum, tree)) in &self.trees {
+            if !active.contains(key) {
+                continue;
+            }
             let Tree::Staged(stage) = tree else { continue };
             let base = owned(self.root, true)?.unwrap();
             let cache = base.join("sources");
