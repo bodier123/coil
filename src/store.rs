@@ -77,24 +77,16 @@ pub fn safe_file(name: &str) -> Result<()> {
     Ok(())
 }
 
-enum Tree {
-    Cached(PathBuf),
-    Staged(TempDir),
-}
-
-impl Tree {
-    fn path(&self) -> &Path {
-        match self {
-            Tree::Cached(dir) => dir,
-            Tree::Staged(dir) => dir.path(),
-        }
-    }
+struct Tree {
+    dir: TempDir,
+    checksum: String,
+    pending: bool,
 }
 
 pub struct Store<'a> {
     pub root: &'a Path,
     pub offline: bool,
-    trees: BTreeMap<String, (String, Tree)>,
+    trees: BTreeMap<String, Tree>,
     archives: BTreeMap<String, Archive>,
 }
 
@@ -109,14 +101,17 @@ impl<'a> Store<'a> {
     }
 
     pub fn path(&self, key: &str) -> &Path {
-        self.trees[key].1.path()
+        self.trees[key].dir.path()
     }
 
     pub fn cached(&mut self, key: &str, checksum: &str) -> Result<bool> {
         ensure!(valid_hex(key, 64), "invalid cache key");
         ensure!(valid_hex(checksum, 64), "invalid source checksum");
-        if let Some((known, _)) = self.trees.get(key) {
-            ensure!(known == checksum, "inconsistent checksum for cached source");
+        if let Some(tree) = self.trees.get(key) {
+            ensure!(
+                tree.checksum == checksum,
+                "inconsistent checksum for cached source"
+            );
             return Ok(true);
         }
         let Some(dir) = owned(self.root, false)? else {
@@ -127,13 +122,22 @@ impl<'a> Store<'a> {
             return Ok(false);
         }
         let path = directory(&dir, &relative)?;
+        // The project cache can still be edited after validation. Resolve
+        // manifests and compile from the same bytes we checked against the pin.
+        let dir = tempfile::tempdir()?;
         ensure!(
-            digest_tree(&path, None)? == checksum,
+            digest_tree(&path, Some(dir.path()))? == checksum,
             "corrupt cached source {}: SHA-256 mismatch",
             path.display()
         );
-        self.trees
-            .insert(key.into(), (checksum.into(), Tree::Cached(path)));
+        self.trees.insert(
+            key.into(),
+            Tree {
+                dir,
+                checksum: checksum.into(),
+                pending: false,
+            },
+        );
         Ok(true)
     }
 
@@ -146,7 +150,14 @@ impl<'a> Store<'a> {
             );
         }
         if !self.cached(&key, &digest)? {
-            self.trees.insert(key, (digest.clone(), Tree::Staged(dir)));
+            self.trees.insert(
+                key,
+                Tree {
+                    dir,
+                    checksum: digest.clone(),
+                    pending: true,
+                },
+            );
         }
         Ok(digest)
     }
@@ -189,11 +200,10 @@ impl<'a> Store<'a> {
                 _ => None,
             })
             .collect();
-        for (key, (checksum, tree)) in &self.trees {
-            if !active.contains(key) {
+        for (key, tree) in &self.trees {
+            if !tree.pending || !active.contains(key) {
                 continue;
             }
-            let Tree::Staged(stage) = tree else { continue };
             let base = owned(self.root, true)?.unwrap();
             let cache = base.join("sources");
             if !cache.try_exists()? {
@@ -203,7 +213,7 @@ impl<'a> Store<'a> {
             // Temporary storage and the project may be on different filesystems.
             let temp = tempfile::tempdir_in(&cache)?;
             ensure!(
-                digest_tree(stage.path(), Some(temp.path()))? == *checksum,
+                digest_tree(tree.dir.path(), Some(temp.path()))? == tree.checksum,
                 "source changed while copying it into the cache"
             );
             fs::rename(temp.path(), cache.join(key))?;
@@ -296,4 +306,28 @@ pub fn snapshot(files: &[(String, PathBuf)], copy_to: Option<&Path>) -> Result<S
         ensure!(read == len, "{name} changed while reading");
     }
     Ok(hex::encode(hash.finalize()))
+}
+
+#[test]
+fn git_snapshot_is_immutable_after_pin_validation() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let key = "a".repeat(64);
+    let cached = owned(root, true)
+        .unwrap()
+        .unwrap()
+        .join("sources")
+        .join(&key);
+    fs::create_dir_all(cached.join("src")).unwrap();
+    let file = cached.join("src/lib.rt");
+    fs::write(&file, "locked").unwrap();
+    let checksum = digest_tree(&cached, None).unwrap();
+    let mut store = Store::new(root, true);
+    assert!(store.cached(&key, &checksum).unwrap());
+    fs::write(file, "edited after verification").unwrap();
+    assert_eq!(
+        fs::read_to_string(store.path(&key).join("src/lib.rt")).unwrap(),
+        "locked"
+    );
+    assert!(Store::new(root, true).cached(&key, &checksum).is_err());
 }
