@@ -1,24 +1,30 @@
 # Coil on `feature/coil`
 
-Path, Git and local registry sources resolve per program. `cargo test --locked`
-covers shared and conflicting dependencies, cycles, conservative updates, lock
-validation, cache corruption and cleanup. The solver also agrees with exhaustive
-search on 4,000 small graphs. PubGrub 0.4 accepted a cyclic solution when an
-acyclic release was available. A separate SIGKILL before lock replacement left
-the old file intact.
+`cargo test --locked` passes on Rust 1.89 and stable. A separate run with
+sockets blocked also passed. The installed CLI reproduced the checked-in
+diamond lock and explained both paths to `wire`.
 
-Coil now calls Rattle directly. The previous generated project needed 8,305
-configured targets just to analyze the diamond. The native plan has 65 steps,
-including the standard library and proof checks. It reads Rattle's own test
-sources and runner, and keeps checked logic in a private per-user cache.
-`--unproved` is explicit and uses a separate executable path.
+| Coverage | Where to run it |
+| --- | --- |
+| Shared dependencies, ordering, overrides and lock replacement (R1, R5–6, L1, L3–4) | `tests/local.rs` |
+| Conflicts, moving refs and competing updates (R2, L1–2, L5) | `tests/git.rs` |
+| Backtracking, separate binaries, archives and registries (R2–5, F1–3, C3) | `tests/registry.rs` and `src/resolve/oracle.rs` |
+| Build identity, snapshots, missing outputs, concurrent runs and explanations (B1–4, D1) | `src/build` and `tests/rattle.rs` |
+| Cleanup boundaries (C1–2) | `tests/clean.rs` |
 
-With `COIL_RATTLE` at `anthropics/rattle` revision
-`3237c1496bb7566637d2bacf51c67d8c984d4e56`, both offline analysis tests passed
-with sockets blocked externally. All 42 logic libraries matched an independent
-digest. Rust 1.89 and stable passed the fast suite.
+The solver checks cycles during selection. PubGrub 0.4 accepted a cyclic
+solution with an acyclic release available. The differential test enumerates
+release subsets for 4,000 small graphs, including changes to crate names.
 
-`coil -C examples/diamond build --locked --offline -j2` stopped at the missing
-`rattle/build/rattle`. Bootstrap is in stage 1. Next, run
+The direct driver targets `anthropics/rattle` revision
+`3237c1496bb7566637d2bacf51c67d8c984d4e56`. Both offline analysis tests passed.
+Compared with the upstream rules, Coil retains proof input tracking and checks
+the full Linux logic once. The diamond's 65 build and 72 test steps agree on
+the ordered dependencies, logic libraries and proof files.
+
+`coil -C examples/diamond build --locked --offline -j2` stopped at missing
+`rattle/build/rattle`. Bootstrap is in stage 1. The executable parts of R4,
+B1–4 and the Rattle test protocol still need the compiler. Next, point
+`COIL_RATTLE` at the checkout, run
 `cargo test --locked -- --ignored --test-threads=1 --nocapture` with sockets
-blocked, compare against the hand-written target and exercise a fresh project.
+blocked, compare with the hand-written target, then test a fresh project.

@@ -264,3 +264,96 @@ fn library_and_binary_modes_produce_distinct_outputs() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires the bootstrapped Rattle compiler"]
+fn library_tests_route_io_panics_and_ignored_cases() {
+    let dir = support::fixture();
+    let root = dir.path().join("wire");
+    write(
+        root.join("src/lib.rt"),
+        r#"
+#[test]
+fn plain() {}
+
+#[test]
+#[should_panic]
+fn expected_panic() {
+    assert!(false);
+}
+
+#[test]
+#[ignore]
+fn skipped() {
+    assert!(false);
+}
+
+#[test]
+fn with_io()
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{}
+"#,
+    );
+    ok(&root, &["lock"]);
+    let args = ["test", "--offline", "--locked", "--json", "-j2"];
+    for replay in [false, true] {
+        let output = build(&root, &args);
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["action"], "test");
+        if replay {
+            assert_eq!(report["reused"], report["steps"]);
+        }
+        // Only compiler outputs are reusable. Execute the tests on both runs.
+        let log = String::from_utf8_lossy(&output.stderr);
+        for part in [
+            "expected_panic",
+            "ignored",
+            "skipped",
+            "with_io",
+            "3 passed, 0 failed",
+        ] {
+            assert!(log.contains(part), "{log}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the bootstrapped Rattle compiler"]
+fn rust_dialect_program_gets_arguments_and_controls_exit_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root.join("Coil.toml"),
+        "[package]\nname='echo-args'\nversion='0.1.0'\nkind='bin'\n",
+    );
+    write(
+        root.join("src/main.rs"),
+        r#"
+fn main() -> u8 {
+    for arg in std::env::args().skip(1) {
+        println!("{}", arg);
+    }
+    17
+}
+"#,
+    );
+    ok(root, &["lock"]);
+    let output = coil(root)
+        .args([
+            "run",
+            "--locked",
+            "--offline",
+            "--unproved",
+            "-j2",
+            "--",
+            "--json",
+            "two words",
+        ])
+        .output()
+        .unwrap();
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(17), "{diagnostic}");
+    assert_eq!(output.stdout, b"--json\ntwo words\n");
+    assert!(diagnostic.contains("no safety guarantees"));
+}
