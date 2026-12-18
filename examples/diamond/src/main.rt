@@ -1,0 +1,9 @@
+#[unconfined]
+fn main() {
+    println!("{} {}", client::send(), parser::read());
+}
+
+#[test]
+fn round_trip() {
+    assert_eq!(client::send(), parser::read());
+}

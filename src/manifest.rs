@@ -1,0 +1,198 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{Context, Result, ensure};
+use semver::Version;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub package: Package,
+    #[serde(default)]
+    pub dependencies: BTreeMap<String, Request>,
+    #[serde(default)]
+    pub patch: BTreeMap<String, Request>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Package {
+    pub name: String,
+    pub version: Version,
+    #[serde(default)]
+    pub kind: Kind,
+    #[serde(rename = "crate")]
+    pub crate_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Bin,
+    #[default]
+    Lib,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub package: Option<String>,
+    pub path: String,
+}
+
+pub fn parse<T: DeserializeOwned>(text: &str, path: &Path) -> Result<T> {
+    toml::from_str(text).map_err(|e| {
+        // Don't echo a line that may contain a credential.
+        let pos = e.span().map_or(0, |span| span.start);
+        let prefix = text.get(..pos).unwrap_or_default();
+        let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+        let col = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+        anyhow::anyhow!("{}:{line}:{col}: {}", path.display(), e.message())
+    })
+}
+
+pub fn check_name(name: &str) -> Result<()> {
+    ensure!(
+        name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+        "invalid package name {name:?} (use letters, digits, '_' and '-', starting with a letter or '_')"
+    );
+    Ok(())
+}
+
+impl Package {
+    pub fn emitted(&self) -> String {
+        self.crate_name
+            .clone()
+            .unwrap_or_else(|| self.name.replace('-', "_"))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        check_name(&self.name)?;
+        let name = self.emitted();
+        check_name(&name)?;
+        ensure!(
+            !name.contains('-') && name != "_",
+            "invalid crate name {name:?}"
+        );
+        ensure!(
+            !matches!(
+                name.as_str(),
+                "core" | "os" | "access" | "heap" | "global" | "alloc" | "std"
+            ),
+            "crate name '{name}' belongs to Rattle's standard library"
+        );
+        Ok(())
+    }
+}
+
+impl Request {
+    pub fn name<'a>(&'a self, alias: &'a str) -> &'a str {
+        self.package.as_deref().unwrap_or(alias)
+    }
+
+    pub fn validate(&self, alias: &str) -> Result<()> {
+        check_name(alias)?;
+        check_name(self.name(alias))?;
+        check_relative(&self.path)
+    }
+}
+
+impl Manifest {
+    pub fn read(dir: &Path) -> Result<Self> {
+        let path = dir.join("Coil.toml");
+        let text = read_file(&path)?;
+        let manifest: Self = parse(&text, &path)?;
+        manifest
+            .package
+            .validate()
+            .with_context(|| format!("{} [package]", path.display()))?;
+        for (section, deps) in [
+            ("dependencies", &manifest.dependencies),
+            ("patch", &manifest.patch),
+        ] {
+            for (key, dep) in deps {
+                ensure!(
+                    section != "patch" || dep.package.is_none(),
+                    "{} [patch] {key}: a patch cannot rename a package",
+                    path.display()
+                );
+                dep.validate(key)
+                    .with_context(|| format!("{} [{section}] {key}", path.display()))?;
+            }
+        }
+        Ok(manifest)
+    }
+}
+
+pub fn read_file(path: &Path) -> Result<String> {
+    let attr =
+        fs::symlink_metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
+    ensure!(attr.is_file(), "{} must be a regular file", path.display());
+    ensure!(
+        attr.len() <= 8 * 1024 * 1024,
+        "{} exceeds 8 MiB",
+        path.display()
+    );
+    fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))
+}
+
+fn check_relative(path: &str) -> Result<()> {
+    ensure!(
+        !path.is_empty()
+            && !path.contains(['\\', ':'])
+            && !path.contains(char::is_control)
+            && !Path::new(path).is_absolute(),
+        "expected a relative path, got {path:?}"
+    );
+    Ok(())
+}
+
+// Resolve '..' against the package, never the process's current directory.
+pub fn relative(base: &str, path: &str) -> Result<String> {
+    check_relative(path)?;
+    let mut result = PathBuf::new();
+    for part in Path::new(base)
+        .components()
+        .chain(Path::new(path).components())
+    {
+        match part {
+            Component::Normal(name) => {
+                ensure!(
+                    name != ".git" && name != ".coil",
+                    "reserved path component in {path:?}"
+                );
+                result.push(name);
+            }
+            Component::CurDir => (),
+            Component::ParentDir if result.pop() => (),
+            _ => anyhow::bail!("{path:?} escapes the source root from {base:?}"),
+        }
+    }
+    Ok(if result.as_os_str().is_empty() {
+        ".".into()
+    } else {
+        result.to_string_lossy().into_owned()
+    })
+}
+
+pub fn directory(root: &Path, relative: &str) -> Result<PathBuf> {
+    let mut dir = root.to_owned();
+    for part in Path::new(relative).components() {
+        if let Component::Normal(name) = part {
+            dir.push(name);
+            let metadata = fs::symlink_metadata(&dir)
+                .with_context(|| format!("cannot open {}", dir.display()))?;
+            ensure!(
+                metadata.is_dir(),
+                "expected a directory (no symlinks) at {}",
+                dir.display()
+            );
+        }
+    }
+    Ok(dir)
+}

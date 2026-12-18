@@ -1,0 +1,20 @@
+[package]
+name = "rattle-coil"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "A package manager for Rattle"
+repository = "https://github.com/bodier123/coil"
+publish = false
+
+[[bin]]
+name = "coil"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.6", features = ["derive"] }
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+toml = "1"

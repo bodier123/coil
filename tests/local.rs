@@ -1,0 +1,182 @@
+mod support;
+use std::{fs, os::unix::fs::symlink};
+use support::*;
+
+#[test]
+fn shared_package_retains_both_edges() {
+    let dir = fixture();
+    let root = dir.path();
+    assert!(err(root, &["tree"]).contains("coil lock"));
+    assert!(err(root, &["why", "wire"]).contains("missing"));
+    assert!(err(root, &["lock", "--locked"]).contains("missing"));
+    let plan = ok(root, &["lock", "--dry-run"]);
+    assert!(!root.join("Coil.lock").exists());
+    ok(root, &["lock"]);
+    let path = root.join("Coil.lock");
+    let before = fs::metadata(&path).unwrap().modified().unwrap();
+    let bytes = fs::read_to_string(&path).unwrap();
+    assert_eq!(bytes, include_str!("../examples/diamond/Coil.lock"));
+    assert_eq!(ok(root, &["tree"]), plan);
+    assert!(plan.contains("wire v1.0.0 (wire) (*)"));
+    let why = ok(root, &["why", "wire"]);
+    assert!(why.contains("demo -> client -> wire"));
+    assert!(why.contains("demo -> parser -> wire"));
+    assert!(err(root, &["why", "missing"]).contains("missing"));
+    write(root.join("client/src/lib.rt"), "pub fn send() -> u8 { 0 }");
+    ok(root, &["lock", "--locked"]);
+    ok(root, &["lock"]);
+    assert_eq!(before, fs::metadata(&path).unwrap().modified().unwrap());
+    assert_eq!(bytes, fs::read_to_string(path).unwrap());
+}
+
+#[test]
+fn portable_lock_ignores_declaration_order_but_tracks_edges() {
+    let dir = fixture();
+    let root = dir.path();
+    let path = root.join("Coil.toml");
+    let text = fs::read_to_string(&path).unwrap();
+    let mut lines: Vec<_> = text.lines().collect();
+    let last = lines.len() - 1;
+    lines.swap(last, last - 1);
+    write(&path, lines.join("\n"));
+    ok(root, &["lock"]);
+    let expected = include_str!("../examples/diamond/Coil.lock");
+    let lock = root.join("Coil.lock");
+    assert_eq!(expected, fs::read_to_string(&lock).unwrap());
+    write(&path, lines[..last].join("\n"));
+    for args in [&["tree"][..], &["why", "wire"], &["lock", "--locked"]] {
+        assert!(err(root, args).contains("stale"));
+        assert_eq!(expected, fs::read_to_string(&lock).unwrap());
+    }
+    ok(root, &["lock"]);
+    assert!(!ok(root, &["tree"]).contains("client"));
+}
+
+#[test]
+fn detects_cycle_after_root_patch() {
+    let dir = fixture();
+    let root = dir.path();
+    let path = root.join("Coil.toml");
+    let text = fs::read_to_string(&path).unwrap();
+    write(path, text + "\n[patch]\nwire = { path = 'replacement' }");
+    write(
+        root.join("replacement/Coil.toml"),
+        "
+[package]
+name = 'wire'
+version = '1.0.0'
+[dependencies]
+parser = {path = '../parser'}",
+    );
+    let message = err(root, &["lock"]);
+    assert!(
+        message.contains("cycle") && message.contains("wire -> parser -> wire"),
+        "{message}"
+    );
+    assert!(!root.join("Coil.lock").exists());
+}
+
+#[test]
+fn package_alias_does_not_rename_an_emitted_crate() {
+    let dir = fixture();
+    let root = dir.path();
+    ok(root, &["lock"]);
+    let manifest = root.join("parser/Coil.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    write(
+        manifest,
+        text.replace(
+            "wire = { path = \"../wire\"",
+            "codec = { package = 'protocol', path = '../new'",
+        ),
+    );
+    write(
+        root.join("new/Coil.toml"),
+        "[package]\nname='protocol'\ncrate='wire'\nversion='2.0.0'",
+    );
+    let message = err(root, &["lock"]);
+    for expected in [
+        "crate 'wire'",
+        "demo -> client -> wire",
+        "demo -> parser -> protocol",
+    ] {
+        assert!(message.contains(expected), "{message}");
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("Coil.lock")).unwrap(),
+        include_str!("../examples/diamond/Coil.lock")
+    );
+}
+
+#[test]
+fn rejects_malformed_sources_and_paths() {
+    let dir = fixture();
+    let root = dir.path();
+    let original = fs::read_to_string(root.join("client/Coil.toml")).unwrap();
+    for (replacement, expected) in [
+        ("../../outside", "escapes"),
+        ("/etc", "relative"),
+        (".git", "reserved"),
+        ("../link", "symlinks"),
+    ] {
+        if replacement.ends_with("link") {
+            symlink(root.join("wire"), root.join("link")).unwrap();
+        }
+        write(
+            root.join("client/Coil.toml"),
+            original.replace("../wire", replacement),
+        );
+        let message = err(root, &["lock"]);
+        assert!(message.contains(expected), "{message}");
+    }
+    write(
+        root.join("client/Coil.toml"),
+        original + "\n[patch]\nwire = {path = '.'}",
+    );
+    assert!(err(root, &["lock"]).contains("only allowed"));
+    write(
+        root.join("Coil.toml"),
+        "[package]\nname='bad'\nversion='1.0.0'\nkidn='lib'",
+    );
+    let message = err(root, &["lock"]);
+    assert!(
+        message.contains("Coil.toml:4:") && message.contains("unknown field"),
+        "{message}"
+    );
+}
+
+#[test]
+fn refuses_corrupt_or_unreadable_lock_before_resolution() {
+    let dir = fixture();
+    let root = dir.path();
+    let path = root.join("Coil.lock");
+    let good = include_str!("../examples/diamond/Coil.lock");
+    for (text, expected) in [
+        ("version = 999\n".into(), "unsupported lock version"),
+        (
+            good.replace("to = \"parser\"", "to = \"ghost\""),
+            "missing crate",
+        ),
+        (
+            good.replace("source = { path = \"wire\"", "source = { path = \"alias\""),
+            "wrong source",
+        ),
+        ("version =".into(), "Coil.lock:1:"),
+    ] {
+        write(&path, &text);
+        let message = err(root, &["lock"]);
+        assert!(message.contains(expected), "{message}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+    fs::set_permissions(
+        &path,
+        <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o000),
+    )
+    .unwrap();
+    // Root can read mode 000. It should see the malformed document.
+    let message = err(root, &["lock"]);
+    assert!(
+        message.contains("Permission denied") || message.contains("Coil.lock:1:"),
+        "{message}"
+    );
+}
