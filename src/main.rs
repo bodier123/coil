@@ -96,6 +96,12 @@ enum Command {
         #[command(flatten)]
         options: Options,
     },
+    /// Remove generated build outputs and keep fetched sources
+    Clean {
+        /// Show what would be removed
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Show dependencies from Coil.lock
     Tree {
         /// Limit the graph to one workspace member
@@ -141,6 +147,15 @@ fn query(root: &Path, package: Option<&str>, why: Option<&str>) -> Result<ExitCo
     }
     print!("{text}");
     Ok(ExitCode::SUCCESS)
+}
+
+fn project_guard(root: &Path, dry_run: bool) -> Result<File> {
+    // Lock the stable directory inode. Replacing Coil.lock changes its inode.
+    let guard = File::open(root)?;
+    if !dry_run {
+        guard.lock().context("cannot lock the project directory")?;
+    }
+    Ok(guard)
 }
 
 fn execute(cli: Cli) -> Result<ExitCode> {
@@ -202,12 +217,18 @@ fn execute(cli: Cli) -> Result<ExitCode> {
         ),
         Command::Tree { package } => return query(&root, package.as_deref(), None),
         Command::Why { name, package } => return query(&root, package.as_deref(), Some(&name)),
+        Command::Clean { dry_run } => {
+            let _guard = project_guard(&root, dry_run)?;
+            if store::clean(&root, dry_run)? {
+                let action = if dry_run { "Would remove" } else { "Removed" };
+                println!("{action} .coil/build");
+            } else {
+                println!("Nothing to clean");
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
     };
-    // Lock the stable directory inode. Replacing Coil.lock changes its inode.
-    let guard = File::open(&root)?;
-    if !dry_run {
-        guard.lock().context("cannot lock the project directory")?;
-    }
+    let guard = project_guard(&root, dry_run)?;
     let previous = Lock::read(&root)?;
     let project = Project::read(&root)?;
     if mode.locked || update.is_some() {

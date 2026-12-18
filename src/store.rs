@@ -19,21 +19,45 @@ pub const MAX_BYTES: u64 = 256 * 1024 * 1024;
 /// Only create persistent project state after planning succeeds.
 pub fn owned(root: &Path, create: bool) -> Result<Option<PathBuf>> {
     let dir = root.join(".coil");
-    if !dir.try_exists()? {
-        if !create {
-            return Ok(None);
+    match fs::symlink_metadata(&dir) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if !create {
+                return Ok(None);
+            }
+            let stage = tempfile::tempdir_in(root)?;
+            fs::write(stage.path().join("owner"), OWNER)?;
+            fs::rename(stage.path(), &dir)?;
         }
-        let stage = tempfile::tempdir_in(root)?;
-        fs::write(stage.path().join("owner"), OWNER)?;
-        fs::rename(stage.path(), &dir)?;
+        Err(err) => return Err(err.into()),
+        Ok(meta) => ensure!(
+            meta.is_dir() && read_file(&dir.join("owner")).is_ok_and(|text| text == OWNER),
+            "{} is not a Coil-owned directory",
+            dir.display()
+        ),
     }
-    ensure!(
-        fs::symlink_metadata(&dir)?.is_dir()
-            && read_file(&dir.join("owner")).is_ok_and(|text| text == OWNER),
-        "{} is not a Coil-owned directory",
-        dir.display()
-    );
     Ok(Some(dir))
+}
+
+/// Only build outputs are disposable. Leave locked sources available offline.
+pub fn clean(root: &Path, dry_run: bool) -> Result<bool> {
+    let Some(base) = owned(root, false)? else {
+        return Ok(false);
+    };
+    let path = base.join("build");
+    match fs::symlink_metadata(&path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+        Ok(meta) => ensure!(
+            meta.is_dir(),
+            "refusing to clean a file or symlink at .coil/build"
+        ),
+    }
+    if !dry_run {
+        // On Linux remove_dir_all unlinks symlinks (including Bazel's
+        // convenience symlinks) without following them.
+        fs::remove_dir_all(path).context("cannot remove .coil/build")?;
+    }
+    Ok(true)
 }
 
 pub fn valid_hex(value: &str, length: usize) -> bool {

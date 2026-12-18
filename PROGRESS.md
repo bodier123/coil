@@ -4,8 +4,10 @@
 concurrent writers, interrupted extraction, and 4,000 small graphs checked
 against exhaustive assignments. Workspace binaries can select different
 majors of one crate and fetch their own closure with `fetch --locked -p`.
-A SIGKILL injected at lock replacement
-preserved the old lock. PubGrub 0.4 solved the wire diamond but accepted a
+A SIGKILL before lock replacement left the original lock usable.
+Cleaning the analyzed workspace preserved its lock and archive digests.
+
+PubGrub 0.4 solved the wire diamond but accepted a
 cycle even with an acyclic release available. Coil checks cycles and emitted
 crate names while selecting versions, before fetching archives.
 
@@ -18,6 +20,6 @@ both analyzed 8,305 targets. The last
 `rattle/build/rattle`. AnTT built and bootstrap stage 1 is running.
 
 Two independent targets named `demo` also analyzed offline with different
-`wire` majors. Next, check cleanup and build diagnostics. Once the compiler
+`wire` majors. Next, add machine-readable plans and build diagnostics. Once the compiler
 is ready, run `cargo test --locked -- --ignored --test-threads=1` and
 compare the executables with the hand-written targets.
