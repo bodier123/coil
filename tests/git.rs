@@ -304,3 +304,40 @@ fn remote_dependencies_cannot_route_git_fetches_to_local_repositories() {
         "{message}"
     );
 }
+
+#[test]
+fn local_git_directory_cannot_redirect_to_an_external_repository() {
+    let project = diamond();
+    let root = project.path();
+    let other = tempfile::tempdir().unwrap();
+    let gitdir = root.join("remotes/client/.git");
+    let external = other.path().join("git");
+    fs::rename(&gitdir, &external).unwrap();
+    std::os::unix::fs::symlink(&external, &gitdir).unwrap();
+    for is_file in [false, true] {
+        if is_file {
+            fs::remove_file(&gitdir).unwrap();
+            write(&gitdir, format!("gitdir: {}\n", external.display()));
+        }
+        let message = err(root, &["lock"]);
+        assert!(message.contains("local Git"), "{message}");
+        assert!(!root.join("Coil.lock").exists());
+        assert!(!root.join(".coil").exists());
+    }
+}
+
+#[test]
+fn a_standalone_bare_repository_is_a_valid_local_source() {
+    let project = diamond();
+    let root = project.path();
+    fs::rename(root.join("remotes/client/.git"), root.join("client.git")).unwrap();
+    let manifest = root.join("Coil.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    write(
+        manifest,
+        text.replace("file:remotes/client", "file:client.git"),
+    );
+    ok(root, &["lock"]);
+    assert!(ok(root, &["tree"]).contains("file:client.git"));
+    ok(root, &["fetch", "--locked", "--offline"]);
+}

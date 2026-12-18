@@ -254,3 +254,27 @@ fn machine_readable_queries_preserve_edges_without_writing_the_project() {
     );
     assert!(!root.join(".coil").exists());
 }
+
+#[test]
+fn interrupting_a_lock_write_preserves_the_previous_file() {
+    use std::os::unix::process::ExitStatusExt;
+    let dir = fixture();
+    let root = dir.path();
+    ok(root, &["lock"]);
+    let path = root.join("Coil.lock");
+    let before = fs::read(&path).unwrap();
+    let manifest = root.join("wire/Coil.toml");
+    let old = fs::read_to_string(&manifest).unwrap();
+    write(&manifest, old.replace("1.0.0", "1.1.0"));
+    // Only the new lock needs a write. Linux interrupts that write at 256
+    // bytes, independent of filesystem speed or how the process is scheduled.
+    let status = std::process::Command::new("prlimit")
+        .current_dir(root)
+        .args(["--fsize=256:256", "--", env!("CARGO_BIN_EXE_coil"), "lock"])
+        .status()
+        .unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGXFSZ));
+    assert_eq!(fs::read(path).unwrap(), before);
+    write(manifest, old);
+    ok(root, &["lock", "--locked"]);
+}

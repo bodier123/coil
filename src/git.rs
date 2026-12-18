@@ -1,6 +1,6 @@
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -124,6 +124,42 @@ fn git(dir: &Path) -> Command {
     cmd
 }
 
+// A directory under the project may still be a worktree pointing elsewhere.
+// Pass the validated Git directory itself to upload-pack so Git cannot
+// discover a sibling repository by trying a different suffix.
+fn local_repository(root: &Path, path: &str) -> Result<PathBuf> {
+    let dir = directory(root, path)?;
+    let dot = dir.join(".git");
+    let repo = match fs::symlink_metadata(&dot) {
+        Ok(meta) => {
+            ensure!(
+                meta.is_dir(),
+                "local Git sources require a standalone repository, without a .git link or file"
+            );
+            dot
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => dir,
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(
+        fs::symlink_metadata(repo.join("HEAD"))?.is_file(),
+        "invalid local Git HEAD"
+    );
+    directory(&repo, "refs")?;
+    let objects = directory(&repo, "objects")?;
+    for path in [
+        repo.join("commondir"),
+        objects.join("info/alternates"),
+        objects.join("info/http-alternates"),
+    ] {
+        ensure!(
+            matches!(fs::symlink_metadata(path),Err(e) if e.kind()==io::ErrorKind::NotFound),
+            "local Git sources cannot refer to another object store"
+        );
+    }
+    Ok(repo)
+}
+
 impl Reference {
     pub fn fetch(&self, store: &mut Store<'_>, locked: Option<&Pin>) -> Result<Pin> {
         if let Some(pin) = locked
@@ -155,10 +191,20 @@ impl Reference {
             "cannot initialize temporary Git repository"
         );
         let mut command = git(dir);
+        command.arg("fetch");
         let url = if let Some(path) = self.url.strip_prefix("file:") {
-            command.env("GIT_ALLOW_PROTOCOL", "file");
-            directory(store.root, path)
-                .with_context(|| format!("cannot fetch {} at {wanted}", self.url))?
+            command
+                .arg("--upload-pack=git-upload-pack --strict")
+                .env("GIT_ALLOW_PROTOCOL", "file")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null");
+            local_repository(store.root, path)
+                .with_context(|| {
+                    format!(
+                        "cannot fetch {} at {wanted} from a local Git repository",
+                        self.url
+                    )
+                })?
                 .into_os_string()
         } else {
             command.env("GIT_ALLOW_PROTOCOL", "https:ssh");
@@ -166,7 +212,6 @@ impl Reference {
         };
         let result = command
             .args([
-                "fetch",
                 "--quiet",
                 "--depth=1",
                 "--no-tags",
