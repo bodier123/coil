@@ -1,15 +1,17 @@
 # Coil on `feature/coil`
 
-`cargo test --locked` covers path and disposable Git diamonds, stale and
-corrupt locks, moved tags, competing updates and failed plans. Try
-`cargo run -- -C examples/diamond why wire`. A local SIGKILL at the lock
-rename left the old bytes intact.
+`cargo test --locked` covers the local and Git diamonds, moved tags,
+concurrent updates, corrupt locks, failed plans and Bazel input staging.
+A SIGKILL injected at lock replacement also preserved the old lock.
 
-Upstream `anthropics/rattle@3237c1496bb7566637d2bacf51c67d8c984d4e56`,
-Bazel 9.3.1. Upstream and hand-written targets passed analysis, including
-the test harness with sockets blocked and network profiling disabled.
-`bazel build //app:demo` stopped at missing `build/rattle`. The compiler
-bootstrap is running with `JOBS=3`.
+With `COIL_RATTLE` pointing to `anthropics/rattle` at
+`3237c1496bb7566637d2bacf51c67d8c984d4e56` and Bazel 9.3.1 prepared,
+`cargo test --test rattle analyze_git_program_offline -- --ignored`
+passed with sockets blocked externally. The generated graph and a hand-written
+one both analyzed 8,305 targets. No executable yet. The latest
+`coil -C examples/diamond build --locked --offline` stopped at missing
+`rattle/build/rattle`. AnTT built and bootstrap stage 1 is running.
 
-Next, generate and run those targets from the locked graph. Then add
-local registry resolution and separate workspace programs.
+Next, finish the executable and failure checks with
+`cargo test --test rattle -- --ignored --test-threads=1`.
+In parallel, check local registry resolution against an exhaustive oracle.

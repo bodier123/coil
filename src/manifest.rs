@@ -4,19 +4,26 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use semver::Version;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::git::{self, Reference};
 use crate::store::valid_hex;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub package: Package,
+    pub toolchain: Option<Toolchain>,
     #[serde(default)]
     pub dependencies: BTreeMap<String, Request>,
     #[serde(default)]
     pub patch: BTreeMap<String, Request>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Toolchain {
+    pub rattle: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -28,6 +35,12 @@ pub struct Package {
     pub kind: Kind,
     #[serde(rename = "crate")]
     pub crate_name: Option<String>,
+    #[serde(
+        default,
+        rename = "const-eval",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub const_eval: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
@@ -181,6 +194,13 @@ impl Manifest {
         let path = dir.join("Coil.toml");
         let text = read_file(&path)?;
         let manifest: Self = parse(&text, &path)?;
+        if let Some(pin) = &manifest.toolchain {
+            ensure!(
+                valid_hex(&pin.rattle, 40),
+                "{} [toolchain] expected a full Rattle commit",
+                path.display()
+            );
+        }
         manifest
             .package
             .validate()

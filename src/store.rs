@@ -146,13 +146,15 @@ impl<'a> Store<'a> {
 
 /// Hash names and bytes with explicit boundaries. Directory order, mtimes, and
 /// the umask do not affect the identity of a source tree.
-fn digest_tree(root: &Path, copy_to: Option<&Path>) -> Result<String> {
+pub fn digest_tree(root: &Path, copy_to: Option<&Path>) -> Result<String> {
     let mut hash = Sha256::new();
     let mut count = 0;
     let mut size = 0;
     let mut pending = vec![PathBuf::new()];
     while let Some(dir) = pending.pop() {
-        let mut entries = fs::read_dir(root.join(&dir))?.collect::<io::Result<Vec<_>>>()?;
+        let mut entries = fs::read_dir(root.join(&dir))?
+            .take(MAX_FILES + 1)
+            .collect::<io::Result<Vec<_>>>()?;
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
             count += 1;

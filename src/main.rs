@@ -1,7 +1,9 @@
+mod build;
 mod git;
 mod graph;
 mod lock;
 mod manifest;
+mod offline;
 mod resolve;
 mod store;
 
@@ -12,6 +14,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 
+use crate::build::{Options, Task};
 use crate::lock::Lock;
 use crate::resolve::Resolver;
 use crate::store::Store;
@@ -58,6 +61,33 @@ enum Command {
         #[arg(long)]
         offline: bool,
     },
+    /// Compile a binary or library with upstream Rattle
+    Build {
+        #[command(flatten)]
+        mode: Mode,
+        #[command(flatten)]
+        options: Options,
+        /// Ask Bazel to analyze the target without compiling
+        #[arg(long)]
+        analyze: bool,
+    },
+    /// Compile and launch a binary
+    Run {
+        #[command(flatten)]
+        mode: Mode,
+        #[command(flatten)]
+        options: Options,
+        /// Arguments after -- go to the program
+        #[arg(last = true)]
+        args: Vec<std::ffi::OsString>,
+    },
+    /// Run this crate's #[test] functions through Rattle's harness
+    Test {
+        #[command(flatten)]
+        mode: Mode,
+        #[command(flatten)]
+        options: Options,
+    },
     /// Show dependencies from Coil.lock
     Tree,
     /// Explain why a package is present
@@ -70,7 +100,7 @@ fn current(root: &Path, previous: Option<&Lock>) -> Result<()> {
         .check_local(root)
 }
 
-fn execute(cli: Cli) -> Result<()> {
+fn execute(cli: Cli) -> Result<ExitCode> {
     let root = cli
         .directory
         .canonicalize()
@@ -95,10 +125,36 @@ fn execute(cli: Cli) -> Result<()> {
                 _ => eprintln!("Coil.lock is up to date"),
             }
         }
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
+    let mut build = None;
     let (mode, dry_run, update) = match cli.command {
+        Command::Build {
+            mode,
+            mut options,
+            analyze,
+        } => {
+            if analyze {
+                options.task = Task::Analyze;
+            }
+            build = Some(options);
+            (mode, false, None)
+        }
+        Command::Run {
+            mode,
+            mut options,
+            args,
+        } => {
+            options.task = Task::Run(args);
+            build = Some(options);
+            (mode, false, None)
+        }
+        Command::Test { mode, mut options } => {
+            options.task = Task::Test;
+            build = Some(options);
+            (mode, false, None)
+        }
         Command::Lock { mode, dry_run } => (mode, dry_run, None),
         Command::Fetch(mode) => (mode, false, None),
         Command::Update {
@@ -124,6 +180,12 @@ fn execute(cli: Cli) -> Result<()> {
     if mode.locked || update.is_some() {
         current(&root, previous.as_ref())?;
     }
+    if let Some(options) = &build {
+        options.validate(manifest::Manifest::read(&root)?.package.kind)?;
+    }
+    if mode.offline {
+        offline::enforce()?;
+    }
     let mut store = Store::new(&root, mode.offline);
     let plan = Resolver::new(
         &mut store,
@@ -144,6 +206,10 @@ fn execute(cli: Cli) -> Result<()> {
             plan.write(&root).context("cannot write Coil.lock")?;
         }
     }
+    if let Some(options) = build {
+        let program = plan.programs.values().next().unwrap();
+        return build::execute(&store, program, options, guard);
+    }
     if let Some(name) = update {
         print!("{}", plan.changes(previous.as_ref().unwrap(), &name));
     } else if dry_run {
@@ -156,12 +222,12 @@ fn execute(cli: Cli) -> Result<()> {
     } else {
         eprintln!("Coil.lock is up to date");
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn main() -> ExitCode {
     match execute(Cli::parse()) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("error: {err:#}");
             ExitCode::FAILURE

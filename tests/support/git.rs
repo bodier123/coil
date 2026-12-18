@@ -2,7 +2,7 @@ use std::{fs, path::Path, process::Command};
 
 use tempfile::TempDir;
 
-use super::{fixture, write};
+use crate::support::{fixture, write};
 
 pub fn git(repo: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
