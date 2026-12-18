@@ -1,6 +1,5 @@
 use std::env;
-use std::ffi::OsString;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -8,7 +7,7 @@ use std::process::Command;
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 
-use crate::manifest::{Project, read_file};
+use crate::manifest::Project;
 
 pub const REVISION: &str = "3237c1496bb7566637d2bacf51c67d8c984d4e56";
 
@@ -29,22 +28,19 @@ pub fn digest(file: &Path) -> Result<String> {
 pub struct Toolchain {
     pub module: PathBuf,
     pub revision: String,
-    pub bazel_version: String,
-    bazel: OsString,
 }
 
 impl Toolchain {
-    pub fn find(project: &Path) -> Result<Self> {
+    pub fn find(project: &Project) -> Result<Self> {
         let path = env::var_os("COIL_RATTLE")
             .context("set COIL_RATTLE to a prepared checkout of anthropics/rattle")?;
         let checkout = PathBuf::from(path)
             .canonicalize()
             .context("cannot open COIL_RATTLE")?;
-        let module = checkout.join("rattle");
-        let pin = Project::read(project)?
+        let pin = project
             .toolchain
-            .map(|t| t.rattle)
-            .unwrap_or_else(|| REVISION.to_string());
+            .as_ref()
+            .map_or(REVISION, |t| t.rattle.as_str());
         let git = |args: &[&str]| {
             Command::new("git")
                 .current_dir(&checkout)
@@ -52,13 +48,14 @@ impl Toolchain {
                 .env_remove("GIT_WORK_TREE")
                 .env_remove("GIT_INDEX_FILE")
                 .env("GIT_OPTIONAL_LOCKS", "0")
+                .args(["-c", "core.fsmonitor=false"])
                 .args(args)
                 .output()
                 .context("cannot run git")
         };
         let head = git(&["rev-parse", "--verify", "HEAD"])?;
         ensure!(head.status.success(), "COIL_RATTLE must be a Git checkout");
-        let revision = String::from_utf8(head.stdout)?.trim().to_string();
+        let revision = String::from_utf8(head.stdout)?.trim().to_owned();
         ensure!(
             revision == pin,
             "wrong Rattle revision: expected {pin}, got {revision}"
@@ -78,68 +75,154 @@ impl Toolchain {
             .success(),
             "tracked Rattle toolchain files differ from {pin}"
         );
-        let bazel_version = read_file(&module.join(".bazelversion"))?.trim().to_owned();
-        ensure!(
-            bazel_version.split('.').count() == 3
-                && bazel_version.split('.').all(|s| s.parse::<u32>().is_ok()),
-            "invalid upstream .bazelversion"
-        );
-        let bazel = env::var_os("COIL_BAZEL").unwrap_or_else(|| "bazel".into());
         Ok(Self {
-            module,
+            module: checkout.join("rattle"),
             revision,
-            bazel_version,
-            bazel,
         })
     }
 
-    pub fn compiler(&self) -> Result<String> {
+    pub fn compiler(&self) -> Result<PathBuf> {
         let file = self.module.join("build/rattle");
         ensure!(
             file.is_file(),
-            "Rattle compiler missing at {}; run rattle/bootstrap.sh in the pinned checkout first",
+            "Rattle compiler missing at {}. Run ./bootstrap.sh in the checkout's rattle/ directory first.",
             file.display()
         );
-        digest(&file)
+        Ok(file)
     }
 
-    pub fn command(&self, project: &Path) -> Result<(Command, Option<PathBuf>)> {
-        let create = || {
-            let mut cmd = Command::new(&self.bazel);
-            cmd.current_dir(project)
-                .env("USE_BAZEL_VERSION", &self.bazel_version)
-                .env_remove("X86_MODEL");
-            cmd
-        };
-        let version = create()
-            .arg("--version")
-            .output()
-            .context("cannot start Bazel; install the pinned version or set COIL_BAZEL")?;
-        ensure!(
-            version.status.success(),
-            "cannot run Bazel {}; make sure it is installed locally",
-            self.bazel_version
-        );
-        let found = String::from_utf8(version.stdout)?;
-        ensure!(
-            found.trim() == format!("bazel {}", self.bazel_version),
-            "expected Bazel {}, got {}",
-            self.bazel_version,
-            found.trim()
-        );
-        // Batch mode keeps offline work out of a pre-existing networked server.
-        let mut command = create();
-        command.args([
-            "--batch",
-            "--nohome_rc",
-            "--noworkspace_rc",
-            "--bazelrc=/dev/null",
-        ]);
-        let cache = env::var_os("COIL_BAZEL_ROOT").map(PathBuf::from);
-        if let Some(path) = &cache {
-            ensure!(path.is_absolute(), "COIL_BAZEL_ROOT must be absolute");
-            command.arg(format!("--output_user_root={}", path.display()));
+    pub fn tests(&self, work: &Path) -> Result<()> {
+        // These are the compiler project's test programs and protocol runner.
+        // Only source and the runner are used, independent of its build system.
+        let assets = self.module.join("bazel");
+        let target = work.join("harness");
+        fs::create_dir_all(target.join("proofs"))?;
+        for name in ["plain.rt", "with_io.rt", "protocol.rt", "proofs/Lib.antt"] {
+            fs::copy(assets.join("harness").join(name), target.join(name))
+                .with_context(|| format!("missing Rattle test harness file {name}"))?;
         }
-        Ok((command, cache))
+        fs::copy(assets.join("run_tests.sh"), target.join("run_tests.sh"))?;
+        Ok(())
     }
 }
+
+// Rattle's standard library has privileges that ordinary packages never inherit.
+// These settings belong to the pinned toolchain, never a dependency manifest.
+#[derive(Clone, Copy, Debug)]
+pub struct Library {
+    pub name: &'static str,
+    pub deps: &'static [&'static str],
+    pub type_depth: Option<u32>,
+    pub const_eval: bool,
+    pub excluded: &'static [&'static str],
+}
+
+pub const LIBRARIES: [Library; 7] = [
+    Library {
+        name: "core",
+        deps: &[],
+        type_depth: Some(2),
+        const_eval: false,
+        excluded: &[
+            "any-outline-unproved",
+            "mem-unproved",
+            "object-unproved",
+            "slice-disjoint-unproved",
+        ],
+    },
+    Library {
+        name: "os",
+        deps: &["core"],
+        type_depth: Some(1),
+        const_eval: false,
+        excluded: &[],
+    },
+    Library {
+        name: "access",
+        deps: &["core", "os"],
+        type_depth: Some(0),
+        const_eval: false,
+        excluded: &[],
+    },
+    Library {
+        name: "global",
+        deps: &["core"],
+        type_depth: None,
+        const_eval: false,
+        excluded: &[],
+    },
+    Library {
+        name: "alloc",
+        deps: &["core", "global"],
+        type_depth: Some(6),
+        const_eval: true,
+        excluded: &["alloc-unproved", "object-unproved", "vec-unproved"],
+    },
+    Library {
+        name: "heap",
+        deps: &["core", "access", "os"],
+        type_depth: Some(4),
+        const_eval: true,
+        excluded: &[],
+    },
+    Library {
+        name: "std",
+        deps: &["core", "access", "alloc", "global", "heap", "os"],
+        type_depth: Some(9),
+        const_eval: true,
+        excluded: &[
+            "error-unproved",
+            "object-unproved",
+            "rc-object-counts-unproved",
+            "string-unproved",
+            "sync-arc-object-counts-unproved",
+        ],
+    },
+];
+
+// KnownLogic requires the compiler's libraries as an ordered prefix. The
+// final library supplies the Linux proof used only by the verdict.
+pub const LOGIC: &[(&str, &str)] = &[
+    ("std", "antt/lib/src"),
+    ("native", "antt/lib/native/src"),
+    ("collections", "antt/port/collections/src"),
+    ("seplogic", "antt/port/seplogic/src"),
+    ("RattleIntegers", "logic/semantics/integers/src"),
+    ("RattleTrees", "logic/semantics/trees/src"),
+    ("RattleIeee", "logic/semantics/ieee/src"),
+    ("RattleLanguage", "logic/semantics/language/src"),
+    ("RattleTypeCheck", "logic/guarantees/typecheck/src"),
+    ("RattleMemory", "logic/semantics/memory/src"),
+    ("RattleDenotation", "logic/semantics/denotation/src"),
+    ("RattleMachine", "logic/semantics/machine/src"),
+    ("RattleGuarantees", "logic/guarantees/src"),
+    ("RattleLinuxInputs", "logic/linux/inputs/src"),
+    ("RattleAssembly", "logic/assembly/src"),
+    ("RattleRoutines", "logic/routines/src"),
+    ("RattleCallTable", "build/call-table/src"),
+    ("RattleLinux", "logic/linux/calls/src"),
+    ("RattleAssertions", "logic/assertions/src"),
+    ("RattleTriples", "logic/triples/src"),
+    ("RattleOwnership", "logic/ownership/src"),
+    ("RattleSpecs", "logic/specs/src"),
+    ("RattleLinuxSignatures", "logic/linux/signatures/src"),
+    ("RattleDescriptions", "logic/descriptions/src"),
+    ("RattleGenerated", "logic/generated/src"),
+    ("RattleSep", "logic/sep/src"),
+    ("RattleTypes", "logic/types/src"),
+    ("RattleContracts", "logic/contracts/src"),
+    ("RattleStatements", "logic/statements/src"),
+    ("RattleCoroutines", "logic/coroutines/src"),
+    ("RattleTyping", "logic/typing/src"),
+    ("RattleFutures", "logic/futures/src"),
+    ("RattleGlue", "logic/glue/src"),
+    ("reals", "antt/lib/reals/src"),
+    ("RattleFloats", "logic/floats/src"),
+    ("RattleForeign", "logic/foreign/src"),
+    ("RattleSwapping", "logic/swapping/src"),
+    ("text", "antt/lib/native-text/src"),
+    ("RattleChecker", "logic/checker/src"),
+    ("RattleLinuxDescriptors", "logic/linux/descriptors/src"),
+    ("RattleReordering", "logic/reordering/src"),
+    ("RattleLinuxHost", "logic/linux/host/src"),
+];

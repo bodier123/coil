@@ -1,4 +1,4 @@
-//! Input history is for diagnostics only. Bazel always checks its own cache.
+//! Input history is for diagnostics only.
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};

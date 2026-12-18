@@ -1,4 +1,4 @@
-//! Opt in with a prepared checkout and Bazel repository cache.
+//! Opt in with a prepared checkout.
 //! cargo test --test rattle -- --ignored --test-threads=1
 #[path = "support/git.rs"]
 mod remotes;
@@ -21,7 +21,7 @@ fn build(dir: &Path, args: &[&str]) -> Output {
 }
 
 #[test]
-#[ignore = "requires a pinned Rattle checkout and Bazel's repository cache"]
+#[ignore = "requires a pinned Rattle checkout"]
 fn analyze_git_program_offline() {
     let project = diamond();
     let root = project.path();
@@ -33,7 +33,7 @@ fn analyze_git_program_offline() {
 }
 
 #[test]
-#[ignore = "requires the bootstrapped Rattle compiler and Bazel's repository cache"]
+#[ignore = "requires the bootstrapped Rattle compiler"]
 fn git_program_survives_conflicting_release() {
     let project = diamond();
     let root = project.path();
@@ -47,13 +47,7 @@ fn git_program_survives_conflicting_release() {
     fs::rename(root.join("remotes"), root.join("unavailable")).unwrap();
     let output = build(root, &["build", "--locked", "--offline", "-j2"]);
     assert!(String::from_utf8_lossy(&output.stderr).contains("Built verified executable"));
-    // Lose one of Bazel's outputs and corrupt the copy intended for users.
-    let generated = root
-        .join(".coil/build/project/bazel-bin/crates/demo/demo")
-        .canonicalize()
-        .unwrap();
-    assert!(generated.starts_with(root.join(".coil/build/out")));
-    fs::remove_file(generated).unwrap();
+    // A cached build still has to repair the published copy.
     let published = root.join(".coil/build/dev/verified/demo");
     let bytes = fs::read(&published).unwrap();
     write(&published, b"truncated");
@@ -75,7 +69,7 @@ fn git_program_survives_conflicting_release() {
 }
 
 #[test]
-#[ignore = "requires the bootstrapped Rattle compiler and Bazel's repository cache"]
+#[ignore = "requires the bootstrapped Rattle compiler"]
 fn proof_failure_and_test_failure_do_not_look_like_success() {
     let dir = support::fixture();
     let root = dir.path();
@@ -93,7 +87,7 @@ fn proof_failure_and_test_failure_do_not_look_like_success() {
     );
     let output = coil(root).args(test).output().unwrap();
     let diagnostic = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(3), "{diagnostic}");
+    assert_eq!(output.status.code(), Some(1), "{diagnostic}");
     assert!(diagnostic.contains("round_trip"), "{diagnostic}");
     write(main, text);
     write(
@@ -117,8 +111,8 @@ fn proof_failure_and_test_failure_do_not_look_like_success() {
 }
 
 #[test]
-#[ignore = "requires a pinned Rattle checkout and Bazel's repository cache"]
-fn explains_analysis_changes_and_rejects_a_cold_cache() {
+#[ignore = "requires a pinned Rattle checkout"]
+fn explains_analysis_changes_without_a_build_cache() {
     let dir = support::fixture();
     let root = dir.path();
     ok(root, &["lock"]);
@@ -132,24 +126,40 @@ fn explains_analysis_changes_and_rejects_a_cold_cache() {
         "-j2",
     ];
     let cache = tempfile::tempdir().unwrap();
-    let failed = coil(root)
+    let record = root.join(".coil/build/traces/demo.analysis.json");
+    let first = coil(root)
         .args(opts)
-        .env("COIL_BAZEL_ROOT", cache.path())
+        .env("COIL_HOME", cache.path())
         .output()
         .unwrap();
-    let diagnostic = String::from_utf8_lossy(&failed.stderr);
-    assert_eq!(failed.status.code(), Some(32), "{diagnostic}");
     assert!(
-        diagnostic.contains("repository cache") && failed.stdout.is_empty(),
-        "{diagnostic}"
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
     );
-    let record = root.join(".coil/build/traces/demo.analysis.json");
-    assert!(!record.exists());
-    let first = build(root, &opts);
+    assert_eq!(fs::read_dir(cache.path()).unwrap().count(), 0);
     let report: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
     assert_eq!(report["action"], "analyze");
     assert!(report["verification"].is_null() && report["executable"].is_null());
     assert!(record.exists());
+    let planned = report["plan"].as_array().unwrap();
+    let steps = |step: &str| planned.iter().filter(|a| a["step"] == step).count();
+    assert_eq!(steps("logic"), 1);
+    assert_eq!(steps("verdict"), 1);
+    assert_eq!(steps("link"), 0);
+    assert_eq!(steps("typing"), 10);
+    assert_eq!(steps("theorem"), 22);
+    let client = planned
+        .iter()
+        .find(|a| a["step"] == "contracts" && a["crate"] == "client")
+        .unwrap();
+    let reads = client["inputs"].as_array().unwrap();
+    assert!(reads.iter().any(|name| name == "out/wire.contracts"));
+    assert!(!reads.iter().any(|name| name == "out/parser.contracts"));
+    let bytes = fs::read(&record).unwrap();
+    fs::remove_file(root.join("wire/src/lib.rt")).unwrap();
+    assert!(err(root, &opts).contains("src/lib.rt"));
+    assert_eq!(bytes, fs::read(&record).unwrap());
     write(root.join("wire/src/lib.rt"), "pub fn version() -> u8 { 8 }");
     let changed = build(root, &opts);
     let message = String::from_utf8_lossy(&changed.stderr);
@@ -160,7 +170,7 @@ fn explains_analysis_changes_and_rejects_a_cold_cache() {
 }
 
 #[test]
-#[ignore = "requires the bootstrapped Rattle compiler and Bazel's repository cache"]
+#[ignore = "requires the bootstrapped Rattle compiler"]
 fn concurrent_runs_execute_their_own_snapshots() {
     use std::io::{BufRead, BufReader, Read};
     use std::process::Stdio;
@@ -176,7 +186,7 @@ fn concurrent_runs_execute_their_own_snapshots() {
         .unwrap();
     let mut log = BufReader::new(first.stderr.take().unwrap());
     let mut diagnostic = String::new();
-    // --explain runs after staging and before starting Bazel.
+    // --explain runs after staging and before invoking Rattle.
     while !diagnostic.contains("No previous successful") {
         assert!(log.read_line(&mut diagnostic).unwrap() > 0, "{diagnostic}");
     }
@@ -205,7 +215,7 @@ fn concurrent_runs_execute_their_own_snapshots() {
 }
 
 #[test]
-#[ignore = "requires the bootstrapped Rattle compiler and Bazel's repository cache"]
+#[ignore = "requires the bootstrapped Rattle compiler"]
 fn library_and_binary_modes_produce_distinct_outputs() {
     let dir = support::fixture();
     let root = dir.path();

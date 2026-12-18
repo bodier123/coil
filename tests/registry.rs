@@ -525,7 +525,7 @@ fn malformed_or_moved_workspace_members_are_rejected() {
 }
 
 #[test]
-#[ignore = "requires the bootstrapped Rattle compiler and Bazel's repository cache"]
+#[ignore = "requires the bootstrapped Rattle compiler"]
 fn runs_independent_workspace_binaries_with_the_same_output_name() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, TargetArch};
 
-/// Apply before launching anything. A batch Bazel and all its descendants
+/// Apply before launching anything. The compiler and all its descendants
 /// inherit the restriction, including tests and the program run by Coil.
 pub fn enforce() -> Result<()> {
     let blocked = [

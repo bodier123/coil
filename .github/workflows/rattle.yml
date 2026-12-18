@@ -7,7 +7,7 @@ permissions:
 
 jobs:
   integration:
-    # Dispatch on a disposable runner with Rattle and Bazel's repository cache prepared.
+    # Dispatch on a disposable runner with a bootstrapped Rattle checkout.
     runs-on: [self-hosted, linux, x64, coil-rattle]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0

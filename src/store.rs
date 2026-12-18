@@ -53,8 +53,7 @@ pub fn clean(root: &Path, dry_run: bool) -> Result<bool> {
         ),
     }
     if !dry_run {
-        // On Linux remove_dir_all unlinks symlinks (including Bazel's
-        // convenience symlinks) without following them.
+        // Linux remove_dir_all unlinks nested symlinks without following them.
         fs::remove_dir_all(path).context("cannot remove .coil/build")?;
     }
     Ok(true)
@@ -213,12 +212,11 @@ impl<'a> Store<'a> {
     }
 }
 
-/// Hash names and bytes with explicit boundaries. Directory order, mtimes, and
-/// the umask do not affect the identity of a source tree.
-pub fn digest_tree(root: &Path, copy_to: Option<&Path>) -> Result<String> {
-    let mut hash = Sha256::new();
+/// A dependency may never follow a link. The pinned standard library uses
+/// file symlinks into its third-party sources, all within the toolchain.
+pub fn files(root: &Path, trusted: Option<&Path>) -> Result<Vec<(String, PathBuf)>> {
+    let mut result = Vec::new();
     let mut count = 0;
-    let mut size = 0;
     let mut pending = vec![PathBuf::new()];
     while let Some(dir) = pending.pop() {
         let mut entries = fs::read_dir(root.join(&dir))?
@@ -239,36 +237,63 @@ pub fn digest_tree(root: &Path, copy_to: Option<&Path>) -> Result<String> {
                 pending.push(path);
                 continue;
             }
-            ensure!(ty.is_file(), "non-regular file in source: {name}");
-            let mut file = open_file(&entry.path())?;
-            let len = file.metadata()?.len();
-            ensure!(len <= MAX_BYTES - size, "source exceeds {MAX_BYTES} bytes");
-            size += len;
-            hash.update((name.len() as u64).to_le_bytes());
-            hash.update(name.as_bytes());
-            hash.update(len.to_le_bytes());
-            let mut buf = [0; 32 * 1024];
-            let mut dest = copy_to
-                .map(|base| -> io::Result<_> {
-                    fs::create_dir_all(base.join(&dir))?;
-                    File::create_new(base.join(&path))
-                })
-                .transpose()?;
-            let mut read = 0;
-            loop {
-                let n = io::Read::read(&mut file, &mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                read += n as u64;
-                ensure!(read <= len, "{name} changed while reading");
-                hash.update(&buf[..n]);
-                if let Some(dest) = &mut dest {
-                    io::Write::write_all(dest, &buf[..n])?;
-                }
+            let mut file = entry.path();
+            if ty.is_symlink()
+                && let Some(checkout) = trusted
+            {
+                file = file.canonicalize()?;
+                ensure!(
+                    file.starts_with(checkout) && file.is_file(),
+                    "invalid toolchain link: {name}"
+                );
+            } else {
+                ensure!(ty.is_file(), "non-regular file in source: {name}");
             }
-            ensure!(read == len, "{name} changed while reading");
+            result.push((name.to_owned(), file));
         }
+    }
+    Ok(result)
+}
+
+pub fn digest_tree(root: &Path, copy_to: Option<&Path>) -> Result<String> {
+    snapshot(&files(root, None)?, copy_to)
+}
+
+/// Hash the names and bytes actually copied, with explicit boundaries.
+/// Directory order, mtimes and the umask do not affect the digest.
+pub fn snapshot(files: &[(String, PathBuf)], copy_to: Option<&Path>) -> Result<String> {
+    let mut hash = Sha256::new();
+    let mut size = 0;
+    let mut buf = [0; 32 * 1024];
+    for (name, path) in files {
+        let mut file = open_file(path)?;
+        let len = file.metadata()?.len();
+        ensure!(len <= MAX_BYTES - size, "source exceeds {MAX_BYTES} bytes");
+        size += len;
+        hash.update((name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+        hash.update(len.to_le_bytes());
+        let mut dest = copy_to
+            .map(|base| -> io::Result<_> {
+                let path = base.join(name);
+                fs::create_dir_all(path.parent().unwrap())?;
+                File::create_new(path)
+            })
+            .transpose()?;
+        let mut read = 0;
+        loop {
+            let n = io::Read::read(&mut file, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            read += n as u64;
+            ensure!(read <= len, "{name} changed while reading");
+            hash.update(&buf[..n]);
+            if let Some(dest) = &mut dest {
+                io::Write::write_all(dest, &buf[..n])?;
+            }
+        }
+        ensure!(read == len, "{name} changed while reading");
     }
     Ok(hex::encode(hash.finalize()))
 }

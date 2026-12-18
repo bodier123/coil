@@ -1,9 +1,9 @@
-mod events;
+mod cache;
 mod inputs;
+mod plan;
 mod toolchain;
 mod trace;
 
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::os::fd::AsFd;
@@ -16,7 +16,7 @@ use clap::Args;
 use serde_json::json;
 
 use crate::graph::Program;
-use crate::manifest::{Kind, directory};
+use crate::manifest::{Kind, Project, directory};
 use crate::store::{Store, owned};
 use inputs::Inputs;
 use toolchain::{Toolchain, digest};
@@ -44,7 +44,7 @@ pub struct Options {
     /// Show which inputs changed since this target last succeeded
     #[arg(long)]
     explain: bool,
-    /// Limit concurrent Bazel jobs
+    /// Limit the number of Rattle compiler threads
     #[arg(short = 'j', long, value_parser = clap::value_parser!(u32).range(1..))]
     jobs: Option<u32>,
     #[arg(skip)]
@@ -76,118 +76,55 @@ fn exit_code(status: ExitStatus) -> ExitCode {
 
 fn subdirectory(root: &Path, name: &str) -> Result<PathBuf> {
     let path = root.join(name);
-    if !path.try_exists()? {
-        fs::create_dir(&path)?;
+    if let Err(err) = fs::create_dir(&path)
+        && err.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(err.into());
     }
     directory(root, name)
 }
 
-fn check_output(
-    project: &Path,
-    out: &Path,
-    files: &BTreeMap<String, String>,
-    path: &str,
-) -> Result<PathBuf> {
-    let expected = files
-        .get(path)
-        .with_context(|| format!("Bazel did not produce {path}"))?;
-    let file = project
-        .join("bazel-bin")
-        .join(path)
-        .canonicalize()
-        .with_context(|| format!("missing build output {path}"))?;
-    ensure!(
-        file.starts_with(out) && file.is_file(),
-        "unexpected Bazel output path for {path}"
-    );
-    ensure!(
-        digest(&file)? == *expected,
-        "Bazel output {path} does not match this build"
-    );
-    Ok(file)
+fn diagnostics() -> Result<Stdio> {
+    Ok(Stdio::from(std::io::stderr().as_fd().try_clone_to_owned()?))
 }
 
-fn invoke(
-    toolchain: &Toolchain,
-    project: &Path,
-    out: &Path,
-    events: &Path,
-    label: &str,
-    options: &Options,
-    offline: bool,
-) -> Result<ExitStatus> {
-    let (mut command, cache) = toolchain.command(project)?;
-    command
-        .arg(format!("--output_base={}", out.display()))
-        .arg(if matches!(options.task, Task::Test) {
-            "test"
-        } else {
-            "build"
-        })
-        .args([
-            "--incompatible_strict_action_env",
-            "--sandbox_default_allow_network=false",
-            "--lockfile_mode=error",
-            "--run_validations",
-            // Build the proofs locally instead of importing release proofs.
-            "--define=checked=off",
-            "--color=no",
-            "--noshow_loading_progress",
-        ])
-        .arg(format!("--build_event_json_file={}", events.display()));
-    if let Some(cache) = cache {
-        command.arg(format!("--disk_cache={}/coil-actions", cache.display()));
-    }
-    if let Some(jobs) = options.jobs {
-        command.arg(format!("--jobs={jobs}"));
-    }
-    if offline {
-        // Bazel 9.3.1's network profiler throws when it can't open a socket.
-        command.args([
-            "--repository_disable_download",
-            "--noexperimental_collect_system_network_usage",
-            // Module registry lookups use a separate downloader. A missing
-            // cache entry cannot become available by retrying in offline mode.
-            "--http_connector_attempts=1",
-            "--experimental_repository_downloader_retries=0",
-        ]);
-    }
-    if matches!(options.task, Task::Test) {
-        command.args(["--test_output=errors", "--nocache_test_results"]);
-    }
-    if matches!(options.task, Task::Analyze) {
-        command.arg("--nobuild");
-    }
-    if options.unproved {
-        eprintln!("warning: --unproved skips verification; Rattle makes no safety guarantees");
-    }
-    // Keep diagnostics, including Bazel's test logs, out of program and JSON output.
-    command
-        .stdout(Stdio::from(std::io::stderr().as_fd().try_clone_to_owned()?))
-        .arg(label)
-        .status()
-        .context("cannot launch Bazel")
+fn publish(
+    build: &Path,
+    profile: &str,
+    mode: &str,
+    package: &str,
+    file: &Path,
+    expected: &str,
+) -> Result<PathBuf> {
+    let bin = subdirectory(&subdirectory(build, profile)?, mode)?;
+    // Workspace members can emit identically named Rattle crates.
+    let executable = bin.join(package);
+    let staged = tempfile::NamedTempFile::new_in(bin)?;
+    fs::copy(file, staged.path())?;
+    ensure!(
+        staged.as_file().metadata()?.len() > 0 && digest(staged.path())? == expected,
+        "incomplete executable for {package}"
+    );
+    staged
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o755))?;
+    staged.as_file().sync_all()?;
+    staged.persist(&executable)?;
+    Ok(executable)
 }
 
 pub fn execute(
     store: &Store<'_>,
+    project: &Project,
     program: &Program,
     options: Options,
     guard: File,
     machine: bool,
 ) -> Result<ExitCode> {
-    let toolchain = Toolchain::find(store.root)?;
+    let toolchain = Toolchain::find(project)?;
     let root = &program.root;
-    let kind = program.crates[root].package.kind;
-    let test = matches!(options.task, Task::Test);
-    let analyze = matches!(options.task, Task::Analyze);
-    let target = if test {
-        format!("{root}_test")
-    } else {
-        root.to_owned()
-    };
-    let label = format!("//crates/{root}:{target}");
     let package = &program.crates[root].package.name;
+    let analyze = matches!(options.task, Task::Analyze);
     let mode = if options.unproved {
         "unverified"
     } else {
@@ -198,119 +135,131 @@ pub fn execute(
         ("profile".into(), profile.into()),
         ("verification".into(), mode.into()),
         ("Rattle revision".into(), toolchain.revision.clone()),
-        ("Bazel".into(), toolchain.bazel_version.clone()),
     ]);
-    if !analyze {
-        inputs.insert("Rattle compiler".into(), toolchain.compiler()?);
+    let compiler = if analyze {
+        None
+    } else {
+        Some(toolchain.compiler()?)
+    };
+    let cache = if analyze {
+        None
+    } else {
+        Some(cache::Cache::open(store.root)?)
+    };
+    let stage = match &cache {
+        None => tempfile::tempdir()?,
+        Some(cache) => tempfile::tempdir_in(&cache.root)?,
+    };
+    let work = stage.path();
+    if let Some(compiler) = compiler {
+        // A concurrently rebuilt toolchain must not change the compiler
+        // between the hash and any of the commands it identifies.
+        fs::copy(compiler, work.join("rattle"))?;
+        inputs.insert("Rattle compiler".into(), digest(&work.join("rattle"))?);
     }
+    let units = inputs::stage(work, &toolchain, program, store, &options, &mut inputs)?;
+    let plan = plan::Plan::new(&units, &options);
     let base = owned(store.root, true)?.unwrap();
     let build = subdirectory(&base, "build")?;
-    let out = subdirectory(&build, "out")?;
-    let project = inputs::generate(
-        &build,
-        &toolchain.module,
-        program,
-        store,
-        &options,
-        &mut inputs,
-    )?;
     let trace = trace::Trace::new(&build, package, &options)?;
     if options.explain {
         trace.explain(&inputs);
     }
-    let events = tempfile::NamedTempFile::new_in(&build)?;
-    let status = invoke(
-        &toolchain,
-        &project,
-        &out,
-        events.path(),
-        &label,
-        &options,
-        store.offline,
-    )?;
-    if !status.success() {
-        if store.offline && status.code() == Some(32) {
-            eprintln!(
-                "Offline Bazel needs a populated repository cache. Run 'coil build --analyze' for this package with network access first."
-            );
-        }
-        return Ok(exit_code(status));
-    }
-    let completed = |action: &str, executable: Option<&Path>, summary: String| -> Result<()> {
-        trace.record(&inputs)?;
-        if machine {
-            crate::report::json(json!({
-                "action": action,
-                "package": package,
-                "crate": root,
-                "profile": profile,
-                "verification": (!analyze).then_some(mode),
-                "executable": executable,
-                "target": label,
-                "rattle": toolchain.revision,
-                "bazel": toolchain.bazel_version,
-            }))?;
-        } else {
-            eprintln!("{summary}");
-        }
-        Ok(())
-    };
-    if analyze {
+    let completed =
+        |action: &str, executable: Option<&Path>, summary: String, reused: usize| -> Result<()> {
+            trace.record(&inputs)?;
+            if machine {
+                let actions =
+                    analyze.then(|| {
+                        plan.actions.iter().map(|a|json!({
+                "step":a.step,"crate":a.name,"inputs":a.inputs,"outputs":a.outputs
+            })).collect::<Vec<_>>()
+                    });
+                crate::report::json(json!({
+                    "action":action,"package":package,"crate":root,"profile":profile,
+                    "verification":(!analyze).then_some(mode),"executable":executable,
+                    "rattle":toolchain.revision,"steps":plan.actions.len(),
+                    "reused":reused,"plan":actions
+                }))?;
+            } else {
+                eprintln!("{summary}");
+            }
+            Ok(())
+        };
+    let Some(cache) = cache else {
         completed(
             "analyze",
             None,
-            format!("Analyzed {label} (no compilation or verification)"),
+            format!(
+                "Planned {} Rattle steps for {root} (no compilation or verification)",
+                plan.actions.len()
+            ),
+            0,
+        )?;
+        return Ok(ExitCode::SUCCESS);
+    };
+    if options.unproved {
+        eprintln!("warning: --unproved skips verification; Rattle makes no safety guarantees");
+    }
+    let jobs = options.jobs.map(|n| n as usize).unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(8)
+    });
+    let (outputs, reused) = match cache.build(work, &plan, &inputs, jobs, options.explain)? {
+        cache::Outcome::Failed(status) => return Ok(exit_code(status)),
+        cache::Outcome::Built { outputs, reused } => (outputs, reused),
+    };
+    if let Some(list) = &plan.test_list {
+        let status = Command::new("bash")
+            .current_dir(work)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .arg("harness/run_tests.sh")
+            .args(&plan.executables)
+            .arg(list)
+            .stdout(diagnostics()?)
+            .status()
+            .context("cannot launch the Rattle test runner")?;
+        if !status.success() {
+            return Ok(exit_code(status));
+        }
+        completed(
+            "test",
+            None,
+            format!("Passed {mode} tests for {root}"),
+            reused,
         )?;
         return Ok(ExitCode::SUCCESS);
     }
-    let files = events::outputs(events.path(), &label, test)?;
-    ensure!(
-        toolchain.compiler()? == inputs["Rattle compiler"],
-        "Rattle compiler changed during the build"
-    );
-    if test {
-        completed("test", None, format!("Passed {mode} tests for {root}"))?;
+    if plan.executables.is_empty() {
+        completed(
+            "library",
+            None,
+            format!("Built library {root} ({mode})"),
+            reused,
+        )?;
         return Ok(ExitCode::SUCCESS);
     }
-    let path = format!("crates/{root}/{root}");
-    if kind == Kind::Lib {
-        for ext in ["rti", "rtc", "rtb", "rtg", "rto"] {
-            check_output(&project, &out, &files, &format!("{path}.{ext}"))?;
-        }
-        if !options.unproved {
-            for ext in ["typing", "tests.theorem"] {
-                check_output(&project, &out, &files, &format!("{path}.{ext}"))?;
-            }
-        }
-        completed("library", None, format!("Built library {root} ({mode})"))?;
-        return Ok(ExitCode::SUCCESS);
-    }
-
-    let file = check_output(&project, &out, &files, &path)?;
-    let profile_dir = subdirectory(&build, profile)?;
-    let bin = subdirectory(&profile_dir, mode)?;
-    // Workspace members can emit identically named Rattle crates.
-    let executable = bin.join(package);
-    let staged = tempfile::NamedTempFile::new_in(bin)?;
-    fs::copy(&file, staged.path())?;
-    ensure!(
-        staged.as_file().metadata()?.len() > 0 && digest(staged.path())? == files[&path],
-        "incomplete executable for {root}"
-    );
-    staged
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(0o755))?;
-    staged.as_file().sync_all()?;
-    staged.persist(&executable)?;
+    let path = &plan.executables[0];
+    let executable = publish(
+        &build,
+        profile,
+        mode,
+        package,
+        &work.join(path),
+        &outputs[path],
+    )?;
+    drop(stage);
     completed(
         "binary",
         Some(&executable),
         format!("Built {mode} executable {}", executable.display()),
+        reused,
     )?;
-
     if let Task::Run(args) = options.task {
-        // Keep the project lock until exec has opened this exact inode. Later
-        // builds can replace the path while the running process keeps its copy.
+        // Keep the lock until exec opens this inode. Later invocations can
+        // replace the path while the running process keeps its copy.
         let mut child = Command::new(executable)
             .args(args)
             .current_dir(store.root)
@@ -320,26 +269,4 @@ pub fn execute(
         return Ok(exit_code(child.wait()?));
     }
     Ok(ExitCode::SUCCESS)
-}
-
-#[test]
-fn rejects_missing_modified_or_redirected_artifacts() {
-    use std::os::unix::fs::symlink;
-    let root = tempfile::tempdir().unwrap();
-    let out = root.path().join("out");
-    fs::create_dir(&out).unwrap();
-    symlink(&out, root.path().join("bazel-bin")).unwrap();
-    let file = out.join("demo");
-    fs::write(&file, b"complete").unwrap();
-    let files = BTreeMap::from([("demo".into(), digest(&file).unwrap())]);
-    let check = || check_output(root.path(), &out, &files, "demo");
-    assert_eq!(check().unwrap(), file);
-    fs::write(&file, b"partial").unwrap();
-    assert!(check().is_err());
-    fs::remove_file(&file).unwrap();
-    assert!(check().is_err());
-    let outside = root.path().join("elsewhere");
-    fs::write(&outside, b"complete").unwrap();
-    symlink(outside, file).unwrap();
-    assert!(check().is_err());
 }

@@ -150,7 +150,11 @@ impl Package {
         let name = self.emitted();
         check_name(&name)?;
         ensure!(
-            !name.contains('-') && name != "_",
+            !name.contains('-')
+                && !matches!(
+                    name.as_str(),
+                    "_" | "crate" | "self" | "Self" | "super" | "extern"
+                ),
             "invalid crate name {name:?}"
         );
         ensure!(

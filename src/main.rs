@@ -80,7 +80,7 @@ enum Command {
         mode: Mode,
         #[command(flatten)]
         options: Options,
-        /// Ask Bazel to analyze the target without compiling
+        /// Validate build inputs and plan Rattle steps without compiling
         #[arg(long)]
         analyze: bool,
     },
@@ -286,7 +286,7 @@ fn execute(cli: Cli) -> Result<ExitCode> {
     }
     if let Some(options) = build {
         let program = &plan.programs[selected.unwrap()];
-        return build::execute(&store, program, options, guard, cli.json);
+        return build::execute(&store, &project, program, options, guard, cli.json);
     }
     if let Some(name) = update {
         report::update(
