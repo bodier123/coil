@@ -48,7 +48,7 @@ impl std::error::Error for Conflict {}
 struct Search<'a, F> {
     alternatives: F,
     patches: &'a BTreeMap<String, Request>,
-    update: Option<&'a str>,
+    preferred: &'a BTreeSet<(&'a str, &'a str)>,
     decisions: Vec<Decision>,
 }
 
@@ -57,7 +57,7 @@ struct Search<'a, F> {
 pub fn solve<F>(
     root: &Candidate,
     patches: &BTreeMap<String, Request>,
-    update: Option<&str>,
+    preferred: &BTreeSet<(&str, &str)>,
     alternatives: F,
 ) -> Result<(Program, Option<String>)>
 where
@@ -66,7 +66,7 @@ where
     let mut search = Search {
         alternatives,
         patches,
-        update,
+        preferred,
         decisions: Vec::new(),
     };
     let mut first = None;
@@ -111,7 +111,8 @@ where
         let add = |program: &mut Program, candidate: &Candidate, pending: &mut Vec<_>| {
             let id = candidate.package.emitted();
             let mut dependencies: Vec<_> = candidate.dependencies.iter().rev().collect();
-            dependencies.sort_by_key(|(key, req)| Some(req.name(key)) == self.update);
+            dependencies
+                .sort_by_key(|(key, _)| self.preferred.contains(&(id.as_str(), key.as_str())));
             pending.extend(
                 dependencies
                     .into_iter()

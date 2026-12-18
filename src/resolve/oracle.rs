@@ -87,7 +87,8 @@ impl Case {
             dependencies: requests(&self.roots),
             yanked: false,
         };
-        solve::solve(&root, &BTreeMap::new(), None, |_, name, req, _| {
+        let prefs = Default::default();
+        solve::solve(&root, &BTreeMap::new(), &prefs, |_, name, req, _| {
             let i: usize = name[1..].parse().unwrap();
             Ok((0..2)
                 .rev()

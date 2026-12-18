@@ -602,3 +602,51 @@ fn explains_the_rejected_newest_parent_on_a_no_op_update() {
     }
     assert_eq!(fs::read(root.join("Coil.lock")).unwrap(), before);
 }
+
+#[test]
+fn targeted_update_can_move_an_earlier_siblings_shared_pin() {
+    let project_dir = tempfile::tempdir().unwrap();
+    let root = project_dir.path();
+    project(
+        root,
+        "alpha={version='1', registry='local'}\nbeta={version='1', registry='local'}",
+    );
+    release(
+        root,
+        "local",
+        "alpha",
+        "1.0.0",
+        "[release.dependencies]\nwire={version='*',registry='local'}",
+    );
+    release(
+        root,
+        "local",
+        "beta",
+        "1.0.0",
+        "[release.dependencies]\nclient={version='1',registry='local'}",
+    );
+    release(
+        root,
+        "local",
+        "client",
+        "1.0.0",
+        "[release.dependencies]\nwire={version='1',registry='local'}",
+    );
+    release(root, "local", "wire", "1.0.0", "");
+    ok(root, &["lock"]);
+    release(
+        root,
+        "local",
+        "client",
+        "1.1.0",
+        "[release.dependencies]\nwire={version='2',registry='local'}",
+    );
+    release(root, "local", "wire", "2.0.0", "");
+    let proposal = ok(root, &["update", "client", "--dry-run"]);
+    assert!(
+        proposal.contains("client v1.1.0") && proposal.contains("wire v2.0.0"),
+        "{proposal}"
+    );
+    assert_eq!(ok(root, &["update", "client"]), proposal);
+    ok(root, &["fetch", "--locked", "--offline"]);
+}
