@@ -1,7 +1,7 @@
 //! Compare the actual search with enumeration. The oracle uses bit masks
 //! rather than semver, and knows nothing about the search's decision trail.
 use semver::{Version, VersionReq};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use super::{Candidate, solve};
@@ -15,42 +15,84 @@ type Edges = Vec<(usize, u8)>;
 struct Case {
     roots: Edges,
     deps: Vec<[Edges; 2]>,
-    names: Vec<usize>,
+    names: Vec<[usize; 2]>,
 }
 
 impl Case {
-    fn check(&self, assignment: usize) -> Option<usize> {
-        // Independently compute the reachable set, checking each incoming edge.
-        let mut reachable = 0;
-        let mut names = 0;
-        let mut work = self.roots.clone();
-        let mut next = vec![0_usize; self.deps.len()];
-        while let Some((package, mask)) = work.pop() {
-            let version = (assignment >> package) & 1;
-            if mask & (1 << version) == 0 {
-                return None;
-            }
-            if reachable & (1 << package) != 0 {
-                continue;
-            }
-            let name = 1 << self.names[package];
+    // Each bit stands for a release. Two releases of one package can
+    // coexist if they emit different names. Given a subset, start with its
+    // leaves and include every release whose requirements are already met.
+    // A cycle without a way out is never added to this set.
+    fn possible(&self, subset: u16) -> bool {
+        let mut names = 0u16;
+        let mut pending = subset;
+        while pending != 0 {
+            let bit = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            let name = 1 << self.names[bit / 2][bit % 2];
             if names & name != 0 {
-                return None;
+                return false;
             }
             names |= name;
-            reachable |= 1 << package;
-            for &(to, allowed) in &self.deps[package][version] {
-                next[package] |= 1 << to;
-                work.push((to, allowed));
+        }
+        let satisfied = |edges: &Edges, built: u16| {
+            edges
+                .iter()
+                .all(|&(i, mask)| built & ((mask as u16) << (i * 2)) != 0)
+        };
+        let mut built = 0;
+        loop {
+            let old = built;
+            let mut pending = subset & !built;
+            while pending != 0 {
+                let bit = pending.trailing_zeros() as usize;
+                pending &= pending - 1;
+                if satisfied(&self.deps[bit / 2][bit % 2], built) {
+                    built |= 1 << bit;
+                }
+            }
+            if old == built {
+                return satisfied(&self.roots, built);
             }
         }
-        // A nonempty graph with no remaining leaf has a directed cycle.
-        let mut left = reachable;
-        while left != 0 {
-            let leaf = (0..next.len()).find(|i| left & (1 << i) != 0 && next[*i] & left == 0)?;
-            left &= !(1 << leaf);
+    }
+
+    fn check_solution(&self, graph: &Program) {
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![(&graph.root, &self.roots)];
+        let mut children = BTreeMap::new();
+        while let Some((id, required)) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let edges = &graph.crates[id].dependencies;
+            assert_eq!(edges.len(), required.len());
+            let mut direct = BTreeSet::new();
+            for &(i, mask) in required {
+                let package = format!("p{i}");
+                let target = &edges[&package].to;
+                let child = &graph.crates[target].package;
+                let v = child.version.major as usize - 1;
+                assert_eq!(child.name, package);
+                assert_ne!(mask & (1 << v), 0);
+                assert_eq!(target, &format!("c{}", self.names[i][v]));
+                direct.insert(target);
+                pending.push((target, &self.deps[i][v]));
+            }
+            children.insert(id, direct);
         }
-        Some(reachable)
+        assert_eq!(seen.len(), graph.crates.len());
+        while !children.is_empty() {
+            let leaf = *children
+                .iter()
+                .find(|(_, edges)| edges.is_empty())
+                .expect("cycle in solution")
+                .0;
+            children.remove(leaf);
+            for edges in children.values_mut() {
+                edges.remove(leaf);
+            }
+        }
     }
 
     fn solve(&self) -> anyhow::Result<Program> {
@@ -101,7 +143,7 @@ impl Case {
                         package: Package {
                             name: name.into(),
                             version,
-                            crate_name: Some(format!("c{}", self.names[i])),
+                            crate_name: Some(format!("c{}", self.names[i][v])),
                             kind: Kind::Lib,
                             const_eval: false,
                         },
@@ -131,7 +173,10 @@ fn agrees_with_exhaustive_assignments() {
     for n in 2..=5 {
         for _ in 0..1000 {
             let names = (0..n)
-                .map(|i| if random(5) == 0 { random(n) } else { i })
+                .map(|i| {
+                    let first = if random(5) == 0 { random(n) } else { i };
+                    [first, if random(4) == 0 { random(n * 2) } else { first }]
+                })
                 .collect();
             let mut edges = |rate| {
                 let mut result = Vec::new();
@@ -148,28 +193,12 @@ fn agrees_with_exhaustive_assignments() {
                 roots.push((0, 3));
             }
             let case = Case { roots, deps, names };
-            let valid = (0..(1 << n))
-                .filter_map(|a| case.check(a).map(|set| (a & set, set)))
-                .collect::<Vec<_>>();
+            let possible = (0..(1 << (2 * n))).any(|subset| case.possible(subset));
             let result = case.solve();
-            assert_eq!(result.is_ok(), !valid.is_empty(), "{case:?}: {result:?}");
+            assert_eq!(result.is_ok(), possible, "{case:?}: {result:?}");
             if let Ok(graph) = result {
                 successes += 1;
-                let mut assignment = 0;
-                let mut selected = 0;
-                for (id, node) in &graph.crates {
-                    if id == &graph.root {
-                        continue;
-                    }
-                    let i: usize = node.package.name[1..].parse().unwrap();
-                    assert_eq!(id, &format!("c{}", case.names[i]));
-                    selected |= 1 << i;
-                    assignment |= (node.package.version.major as usize - 1) << i;
-                }
-                assert!(
-                    valid.contains(&(assignment, selected)),
-                    "{case:?}: {graph:?}"
-                );
+                case.check_solution(&graph);
             }
         }
     }

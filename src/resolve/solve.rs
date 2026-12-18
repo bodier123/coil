@@ -27,7 +27,9 @@ impl Route {
 struct Decision {
     package: String,
     selected: usize,
-    count: usize,
+    parent: String,
+    alias: String,
+    options: Vec<Rc<Candidate>>,
     conflicts: BTreeSet<String>,
 }
 
@@ -81,7 +83,7 @@ where
             if involved.contains(&choice.package) {
                 // Each alternative may conflict with a different ancestor. Only
                 // pass those causes up the trail once all alternatives fail.
-                if choice.selected + 1 < choice.count {
+                if choice.selected + 1 < choice.options.len() {
                     choice.conflicts.extend(involved);
                     choice.selected += 1;
                     break;
@@ -144,41 +146,52 @@ where
             route
                 .reasons
                 .push(format!("{expected} {}", patch.unwrap_or(&request).reason()));
-            let options = (self.alternatives)(&program.crates[&parent], &alias, &request, patch)
-                .map_err(|e| e.context(route.description()))?;
-            if options.is_empty() {
-                return Err(Conflict {
-                    message: format!("no matching release for {}", route.description()),
-                    involved: route.packages,
-                }
-                .into());
-            }
-            let choice = if options.len() == 1 {
-                0
-            } else if let Some(existing) = program.crates.get(&options[0].package.emitted())
-                && options
-                    .iter()
-                    .all(|c| c.package.emitted() == existing.package.emitted())
+            // A retained decision has the same incoming edge and prefix.
+            // Filter its version range once, even if many releases conflict.
+            let selected = if let Some(choice) = self.decisions.get(next)
+                && choice.parent == parent
+                && choice.alias == alias
             {
-                // A shared crate has one possible identity. If none matches,
-                // let the regular collision diagnostic below explain both paths.
-                options
-                    .iter()
-                    .position(|c| c.source == existing.source && c.package == existing.package)
-                    .unwrap_or(0)
+                next += 1;
+                choice.options[choice.selected].clone()
             } else {
-                if self.decisions.len() == next {
+                let options =
+                    (self.alternatives)(&program.crates[&parent], &alias, &request, patch)
+                        .map_err(|e| e.context(route.description()))?;
+                let Some(first) = options.first().cloned() else {
+                    return Err(Conflict {
+                        message: format!("no matching release for {}", route.description()),
+                        involved: route.packages,
+                    }
+                    .into());
+                };
+                if options.len() == 1 {
+                    first
+                } else if let Some(existing) = program.crates.get(&first.package.emitted())
+                    && options
+                        .iter()
+                        .all(|c| c.package.emitted() == existing.package.emitted())
+                {
+                    // A shared crate has one possible identity. If none matches,
+                    // let the regular collision diagnostic below explain both paths.
+                    options
+                        .into_iter()
+                        .find(|c| c.source == existing.source && c.package == existing.package)
+                        .unwrap_or(first)
+                } else {
+                    debug_assert_eq!(next, self.decisions.len());
                     self.decisions.push(Decision {
                         package: expected.into(),
+                        parent: parent.clone(),
+                        alias: alias.clone(),
                         selected: 0,
-                        count: options.len(),
+                        options,
                         conflicts: BTreeSet::new(),
                     });
+                    next += 1;
+                    first
                 }
-                next += 1;
-                self.decisions[next - 1].selected
             };
-            let selected = &options[choice];
             let id = selected.package.emitted();
             if matches!(selected.source, crate::graph::Source::Registry(_)) {
                 route
@@ -229,7 +242,7 @@ where
                 );
                 route.crates.push(id.clone());
                 paths.insert(id.clone(), route);
-                add(&mut program, selected, &mut pending);
+                add(&mut program, &selected, &mut pending);
             }
             let edge = Edge {
                 to: id,
