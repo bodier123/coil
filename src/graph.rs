@@ -4,32 +4,71 @@ use std::fmt;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::{Kind, Package, Request, relative};
+use crate::git::Pin;
+use crate::manifest::{Kind, Manifest, Package, Request, Spec, directory, relative};
+use crate::store::{Store, valid_hex};
+use std::path::PathBuf;
 
 /// A source identifies immutable content or a mutable, project-relative package.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Source {
     Path(String),
+    Git { pin: Pin, subdir: String },
 }
 
 impl fmt::Display for Source {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Path(path) => write!(f, "{path}"),
+            Self::Git { pin, subdir } => {
+                write!(
+                    f,
+                    "{}#{}",
+                    pin.url,
+                    pin.commit.get(..12).unwrap_or("invalid")
+                )?;
+                if subdir != "." {
+                    write!(f, ":{subdir}")?;
+                }
+                Ok(())
+            }
         }
     }
 }
 
 impl Source {
-    pub fn child(&self, request: &Request, patch: Option<&Request>) -> Result<Self> {
-        // Overrides are always written relative to the project manifest.
-        if let Some(patch) = patch {
-            return Ok(Self::Path(relative(".", &patch.path)?));
+    pub fn relative(&self, path: &str, patched: bool) -> Result<Self> {
+        // Overrides are always relative to the project manifest.
+        if patched {
+            return Ok(Self::Path(relative(".", path)?));
         }
         match self {
-            Self::Path(path) => Ok(Self::Path(relative(path, &request.path)?)),
+            Self::Path(base) => Ok(Self::Path(relative(base, path)?)),
+            Self::Git { pin, subdir } => Ok(Self::Git {
+                pin: pin.clone(),
+                subdir: relative(subdir, path)?,
+            }),
         }
+    }
+
+    pub fn directory(&self, store: &Store<'_>) -> Result<PathBuf> {
+        match self {
+            Self::Path(path) => directory(store.root, path),
+            Self::Git { pin, subdir } => directory(store.path(&pin.key()), subdir),
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        let path = match self {
+            Self::Path(path) => path,
+            Self::Git { pin, subdir } => {
+                pin.validate()?;
+                subdir
+            }
+        };
+        ensure!(&relative(".", path)? == path, "noncanonical source path");
+        Ok(())
     }
 }
 
@@ -54,6 +93,16 @@ pub struct Node {
     pub source: Source,
     #[serde(default)]
     pub dependencies: BTreeMap<String, Edge>,
+}
+
+impl Node {
+    pub fn matches(&self, manifest: &Manifest) -> bool {
+        self.package == manifest.package
+            && manifest.dependencies.iter().eq(self
+                .dependencies
+                .iter()
+                .map(|(key, edge)| (key, &edge.request)))
+    }
 }
 
 impl fmt::Display for Node {
@@ -110,8 +159,7 @@ impl Program {
             node.package.emitted() == name,
             "wrong crate name for {node}"
         );
-        let Source::Path(path) = &node.source;
-        ensure!(&relative(".", path)? == path, "noncanonical path in {node}");
+        node.source.validate()?;
         for (key, edge) in &node.dependencies {
             edge.request.validate(key)?;
             if let Some(patch) = &edge.patch {
@@ -126,10 +174,15 @@ impl Program {
                 "{name} expects package '{}', found {target}",
                 edge.request.name(key)
             );
-            ensure!(
-                target.source == node.source.child(&edge.request, edge.patch.as_ref())?,
-                "wrong source for '{name}' -> '{key}'"
-            );
+            let matches = match edge.effective().spec()? {
+                Spec::Path(path) => {
+                    node.source.relative(path, edge.patch.is_some())? == target.source
+                }
+                Spec::Git(git, dir) => matches!(&target.source, Source::Git { pin, subdir }
+                    if git.url == pin.url && dir == subdir &&
+                    (!valid_hex(&git.reference, 40) || git.reference == pin.commit)),
+            };
+            ensure!(matches, "wrong source for '{name}' -> '{key}'");
             self.visit(&edge.to, stack, done)?;
             ensure!(
                 target.package.kind == Kind::Lib,
@@ -184,7 +237,7 @@ impl Program {
                     if edge.to == name || self.crates[&edge.to].package.name == name {
                         child += &format!(
                             " ({}{})",
-                            edge.effective().path,
+                            edge.effective().reason(),
                             if edge.patch.is_some() {
                                 ", patched"
                             } else {

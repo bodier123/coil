@@ -1,0 +1,203 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, ensure};
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+use crate::manifest::{directory, read_file, relative};
+
+const OWNER: &str = "rattle-coil v1\n";
+pub const MAX_FILES: usize = 32_768;
+pub const MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Only create persistent project state after planning succeeds.
+pub fn owned(root: &Path, create: bool) -> Result<Option<PathBuf>> {
+    let dir = root.join(".coil");
+    if !dir.try_exists()? {
+        if !create {
+            return Ok(None);
+        }
+        let stage = tempfile::tempdir_in(root)?;
+        fs::write(stage.path().join("owner"), OWNER)?;
+        fs::rename(stage.path(), &dir)?;
+    }
+    ensure!(
+        fs::symlink_metadata(&dir)?.is_dir()
+            && read_file(&dir.join("owner")).is_ok_and(|text| text == OWNER),
+        "{} is not a Coil-owned directory",
+        dir.display()
+    );
+    Ok(Some(dir))
+}
+
+pub fn valid_hex(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub fn safe_file(name: &str) -> Result<()> {
+    ensure!(
+        name != "."
+            && name.len() <= 4096
+            && name.split('/').count() <= 64
+            && relative(".", name)? == name,
+        "invalid source path {name:?}"
+    );
+    Ok(())
+}
+
+enum Tree {
+    Cached(PathBuf),
+    Staged(TempDir),
+}
+
+impl Tree {
+    fn path(&self) -> &Path {
+        match self {
+            Tree::Cached(dir) => dir,
+            Tree::Staged(dir) => dir.path(),
+        }
+    }
+}
+
+pub struct Store<'a> {
+    pub root: &'a Path,
+    pub offline: bool,
+    trees: BTreeMap<String, (String, Tree)>,
+}
+
+impl<'a> Store<'a> {
+    pub fn new(root: &'a Path, offline: bool) -> Self {
+        Self {
+            root,
+            offline,
+            trees: BTreeMap::new(),
+        }
+    }
+
+    pub fn path(&self, key: &str) -> &Path {
+        self.trees[key].1.path()
+    }
+
+    pub fn cached(&mut self, key: &str, checksum: &str) -> Result<bool> {
+        ensure!(valid_hex(key, 64), "invalid cache key");
+        ensure!(valid_hex(checksum, 64), "invalid source checksum");
+        if let Some((known, _)) = self.trees.get(key) {
+            ensure!(known == checksum, "inconsistent checksum for cached source");
+            return Ok(true);
+        }
+        let Some(dir) = owned(self.root, false)? else {
+            return Ok(false);
+        };
+        let relative = format!("sources/{key}");
+        if !dir.join(&relative).try_exists()? {
+            return Ok(false);
+        }
+        let path = directory(&dir, &relative)?;
+        ensure!(
+            digest_tree(&path, None)? == checksum,
+            "corrupt cached source {}: SHA-256 mismatch",
+            path.display()
+        );
+        self.trees
+            .insert(key.into(), (checksum.into(), Tree::Cached(path)));
+        Ok(true)
+    }
+
+    pub fn stage(&mut self, key: String, dir: TempDir, expected: Option<&str>) -> Result<String> {
+        let digest = digest_tree(dir.path(), None)?;
+        if let Some(expected) = expected {
+            ensure!(
+                expected == digest,
+                "source checksum mismatch: expected {expected}, got {digest}"
+            );
+        }
+        if !self.cached(&key, &digest)? {
+            self.trees.insert(key, (digest.clone(), Tree::Staged(dir)));
+        }
+        Ok(digest)
+    }
+
+    pub fn publish(&self) -> Result<()> {
+        for (key, (checksum, tree)) in &self.trees {
+            let Tree::Staged(stage) = tree else { continue };
+            let base = owned(self.root, true)?.unwrap();
+            let cache = base.join("sources");
+            if !cache.try_exists()? {
+                fs::create_dir(&cache)?;
+            }
+            let cache = directory(&base, "sources")?;
+            // Temporary storage and the project may be on different filesystems.
+            let temp = tempfile::tempdir_in(&cache)?;
+            ensure!(
+                digest_tree(stage.path(), Some(temp.path()))? == *checksum,
+                "source changed while copying it into the cache"
+            );
+            fs::rename(temp.path(), cache.join(key))?;
+        }
+        Ok(())
+    }
+}
+
+/// Hash names and bytes with explicit boundaries. Directory order, mtimes, and
+/// the umask do not affect the identity of a source tree.
+fn digest_tree(root: &Path, copy_to: Option<&Path>) -> Result<String> {
+    let mut hash = Sha256::new();
+    let mut count = 0;
+    let mut size = 0;
+    let mut pending = vec![PathBuf::new()];
+    while let Some(dir) = pending.pop() {
+        let mut entries = fs::read_dir(root.join(&dir))?.collect::<io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            count += 1;
+            ensure!(
+                count <= MAX_FILES,
+                "source contains more than {MAX_FILES} entries"
+            );
+            let path = dir.join(entry.file_name());
+            let name = path.to_str().context("non-UTF-8 source path")?;
+            safe_file(name)?;
+            let ty = entry.file_type()?;
+            if ty.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            ensure!(ty.is_file(), "non-regular file in source: {name}");
+            let len = entry.metadata()?.len();
+            ensure!(len <= MAX_BYTES - size, "source exceeds {MAX_BYTES} bytes");
+            size += len;
+            hash.update((name.len() as u64).to_le_bytes());
+            hash.update(name.as_bytes());
+            hash.update(len.to_le_bytes());
+            let mut file = File::open(entry.path())?;
+            let mut buf = [0; 32 * 1024];
+            let mut dest = copy_to
+                .map(|base| -> io::Result<_> {
+                    fs::create_dir_all(base.join(&dir))?;
+                    File::create_new(base.join(&path))
+                })
+                .transpose()?;
+            let mut read = 0;
+            loop {
+                let n = io::Read::read(&mut file, &mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                read += n as u64;
+                ensure!(read <= len, "{name} changed while reading");
+                hash.update(&buf[..n]);
+                if let Some(dest) = &mut dest {
+                    io::Write::write_all(dest, &buf[..n])?;
+                }
+            }
+            ensure!(read == len, "{name} changed while reading");
+        }
+    }
+    Ok(hex::encode(hash.finalize()))
+}

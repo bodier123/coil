@@ -1,13 +1,15 @@
 # Coil on `feature/coil`
 
-`cargo test --locked` exercises the path diamond, patches, crate names and
-lock validation. Try `cargo run -- -C examples/diamond why wire`.
+`cargo test --locked` covers path and disposable Git diamonds, stale and
+corrupt locks, moved tags, competing updates and failed plans. Try
+`cargo run -- -C examples/diamond why wire`. A local SIGKILL at the lock
+rename left the old bytes intact.
 
 Upstream `anthropics/rattle@3237c1496bb7566637d2bacf51c67d8c984d4e56`,
-Bazel 9.3.1. In `rattle/tests/outside`, `bazel build --nobuild :program`
-passed. A separate hand-written `bazel build //app:demo` passed analysis
-then stopped at the missing `build/rattle`. Bazel rejected two owners of
-`wire` as expected. The compiler bootstrap is running with `JOBS=3`.
+Bazel 9.3.1. Upstream and hand-written targets passed analysis, including
+the test harness with sockets blocked and network profiling disabled.
+`bazel build //app:demo` stopped at missing `build/rattle`. The compiler
+bootstrap is running with `JOBS=3`.
 
-Next, pin Git sources and test updates against moving refs. Build the same
-graph through Rattle, then add local registry resolution and workspace programs.
+Next, generate and run those targets from the locked graph. Then add
+local registry resolution and separate workspace programs.

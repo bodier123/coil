@@ -4,6 +4,9 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use semver::Version;
+
+use crate::git::{self, Reference};
+use crate::store::valid_hex;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 #[derive(Debug, Deserialize)]
@@ -39,7 +42,12 @@ pub enum Kind {
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub package: Option<String>,
-    pub path: String,
+    pub path: Option<String>,
+    pub git: Option<String>,
+    pub branch: Option<String>,
+    pub tag: Option<String>,
+    pub rev: Option<String>,
+    pub subdir: Option<String>,
 }
 
 pub fn parse<T: DeserializeOwned>(text: &str, path: &Path) -> Result<T> {
@@ -90,6 +98,12 @@ impl Package {
     }
 }
 
+#[derive(Debug)]
+pub enum Spec<'a> {
+    Path(&'a str),
+    Git(Reference, &'a str),
+}
+
 impl Request {
     pub fn name<'a>(&'a self, alias: &'a str) -> &'a str {
         self.package.as_deref().unwrap_or(alias)
@@ -98,7 +112,67 @@ impl Request {
     pub fn validate(&self, alias: &str) -> Result<()> {
         check_name(alias)?;
         check_name(self.name(alias))?;
-        check_relative(&self.path)
+        self.spec().map(|_| ())
+    }
+
+    pub fn spec(&self) -> Result<Spec<'_>> {
+        let reference = match (&self.rev, &self.branch, &self.tag) {
+            (None, None, None) => "HEAD".to_owned(),
+            (Some(rev), None, None) => {
+                ensure!(
+                    valid_hex(rev, 40),
+                    "expected a full 40-digit Git commit for 'rev'"
+                );
+                rev.clone()
+            }
+            (None, Some(branch), None) => {
+                git::check_ref(branch)?;
+                format!("refs/heads/{branch}")
+            }
+            (None, None, Some(tag)) => {
+                git::check_ref(tag)?;
+                format!("refs/tags/{tag}")
+            }
+            _ => anyhow::bail!("choose only one of 'rev', 'branch' and 'tag'"),
+        };
+        match (&self.path, &self.git) {
+            (Some(path), None) => {
+                ensure!(
+                    reference == "HEAD" && self.subdir.is_none(),
+                    "'rev', 'branch', 'tag' and 'subdir' require 'git'"
+                );
+                check_relative(path)?;
+                Ok(Spec::Path(path))
+            }
+            (None, Some(url)) => {
+                git::check_url(url)?;
+                let subdir = self.subdir.as_deref().unwrap_or(".");
+                ensure!(
+                    relative(".", subdir)? == subdir,
+                    "expected a normalized Git subdirectory"
+                );
+                Ok(Spec::Git(
+                    Reference {
+                        url: url.clone(),
+                        reference,
+                    },
+                    subdir,
+                ))
+            }
+            _ => anyhow::bail!("expected exactly one of 'path' or 'git'"),
+        }
+    }
+
+    pub fn reason(&self) -> String {
+        if let Some(path) = &self.path {
+            path.clone()
+        } else if let Some(tag) = &self.tag {
+            format!("tag {tag}")
+        } else if let Some(branch) = &self.branch {
+            format!("branch {branch}")
+        } else {
+            self.rev.clone().unwrap_or_else(|| "HEAD".to_owned())
+        }
     }
 }
 

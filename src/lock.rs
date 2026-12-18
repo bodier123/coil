@@ -7,8 +7,9 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
+use crate::git::{Pin, Reference};
 use crate::graph::{Program, Source};
-use crate::manifest::{parse, read_file};
+use crate::manifest::{Manifest, Spec, directory, parse, read_file};
 
 const VERSION: u32 = 1;
 
@@ -66,7 +67,115 @@ impl Lock {
                 "incorrect root for '{name}'"
             );
         }
+        self.git_pins(None)?;
         Ok(())
+    }
+
+    pub fn git_pins(&self, update: Option<&str>) -> Result<BTreeMap<Reference, Pin>> {
+        let mut pins = BTreeMap::new();
+        let mut refresh = Vec::new();
+        let mut commits = BTreeMap::new();
+        for program in self.programs.values() {
+            for node in program.crates.values() {
+                for edge in node.dependencies.values() {
+                    if let Spec::Git(reference, _) = edge.effective().spec()? {
+                        let target = &program.crates[&edge.to];
+                        let Source::Git { pin, .. } = &target.source else {
+                            anyhow::bail!("missing Git pin for {}", target.package.name);
+                        };
+                        let key = (&pin.url, &pin.commit);
+                        if let Some(old) = commits.insert(key, &pin.checksum) {
+                            ensure!(
+                                old == &pin.checksum,
+                                "inconsistent checksums for {}",
+                                pin.commit
+                            );
+                        }
+                        if let Some(old) = pins.insert(reference.clone(), pin.clone()) {
+                            ensure!(
+                                &old == pin,
+                                "multiple pins for {} at {}",
+                                reference.url,
+                                reference.reference
+                            );
+                        }
+                        if Some(target.package.name.as_str()) == update
+                            && reference.reference != pin.commit
+                        {
+                            refresh.push(reference);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(name) = update {
+            ensure!(
+                !refresh.is_empty(),
+                "no moving Git dependency named '{name}' in Coil.lock"
+            );
+        }
+        for key in refresh {
+            pins.remove(&key);
+        }
+        Ok(pins)
+    }
+
+    /// Queries only need the lock and mutable manifests, even before the first fetch.
+    pub fn check_local(&self, root: &Path) -> Result<()> {
+        let patches = Manifest::read(root)?.patch;
+        for program in self.programs.values() {
+            for node in program.crates.values() {
+                if let Source::Path(dir) = &node.source {
+                    let manifest = Manifest::read(&directory(root, dir)?)?;
+                    ensure!(
+                        dir == "." || manifest.patch.is_empty(),
+                        "[patch] is only allowed at the project root ({dir})"
+                    );
+                    ensure!(
+                        node.matches(&manifest),
+                        "Coil.lock is stale for {dir}/Coil.toml; run 'coil lock'"
+                    );
+                }
+                for (alias, edge) in &node.dependencies {
+                    let name = edge.request.name(alias);
+                    ensure!(
+                        edge.patch.as_ref() == patches.get(name),
+                        "Coil.lock is stale for patch '{name}'; run 'coil lock'"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn changes(&self, old: &Lock, requested: &str) -> String {
+        let mut out = String::new();
+        for (name, program) in &self.programs {
+            let before = &old.programs[name];
+            for (id, node) in &program.crates {
+                if let Some(prev) = before.crates.get(id) {
+                    if prev.source != node.source || prev.package != node.package {
+                        let why = if node.package.name == requested {
+                            "requested"
+                        } else {
+                            "required"
+                        };
+                        out.push_str(&format!("  {prev} -> {node} ({why})\n"));
+                    }
+                } else {
+                    out.push_str(&format!("  + {node}\n"));
+                }
+            }
+            for (id, node) in &before.crates {
+                if !program.crates.contains_key(id) {
+                    out.push_str(&format!("  - {node}\n"));
+                }
+            }
+        }
+        if out.is_empty() {
+            out.push_str("No changes\n");
+        }
+        out
     }
 
     fn encode(&self) -> Result<String> {
