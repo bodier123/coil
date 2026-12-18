@@ -168,6 +168,11 @@ impl Unit {
                 action.read(output(&dep.name, "contracts"));
             }
         }
+        let reuse_contracts = self.shared() && !contracts && !test_variant;
+        if reuse_contracts {
+            action.flag("--contracts");
+            action.read(output(&self.name, "contracts"));
+        }
         if let Some(depth) = self.standard.and_then(|lib| lib.type_depth) {
             action.option("--max-type-depth", &depth.to_string());
         }
@@ -200,14 +205,11 @@ impl Unit {
             }
             action.io_tests(self);
         }
-        if contracts || test_variant || !self.shared() {
+        if !reuse_contracts {
             let flag = if contracts { "--antt" } else { "--spec" };
             for path in &self.source.specs {
                 action.option(flag, path);
             }
-        } else {
-            action.flag("--contracts");
-            action.read(output(&self.name, "contracts"));
         }
         action.flag(&self.source.root);
         action

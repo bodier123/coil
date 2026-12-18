@@ -53,7 +53,7 @@ fn copy_inputs(
 ) -> Result<Source> {
     let mut source = Source::default();
     let mut specs = BTreeSet::new();
-    for folder in ["src", "specs", "lemmas", "proofs"] {
+    for folder in ["src", "lemmas", "specs", "proofs"] {
         if !proved && folder != "src" {
             continue;
         }
@@ -63,7 +63,11 @@ fn copy_inputs(
             inputs.insert(format!("{name}/{folder}"), "absent".into());
             continue;
         }
-        let files = store::files(&directory(dir, folder)?, checkout)?;
+        let mut files = store::files(&directory(dir, folder)?, checkout)?;
+        // Rattle assigns source locations to AnTT files in argument order.
+        if folder != "src" {
+            files.sort_unstable();
+        }
         let path = format!("crates/{name}/{folder}");
         inputs.insert(
             format!("{name}/{folder}"),
@@ -309,6 +313,7 @@ mod tests {
             store::digest_tree(&dir.path().join("src"), None).unwrap()
         );
         assert_eq!(source.proofs.len(), 3);
+        assert!(source.proofs[1].starts_with("Impls/A.antt="));
         assert_eq!(source.specs.len(), 4);
         assert!(
             source
