@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::git::Pin;
-use crate::manifest::{Kind, Manifest, Package, Request, Spec, directory, relative};
+use crate::manifest::{Kind, Manifest, Package, Request, Spec, check_name, directory, relative};
 use crate::store::{Store, valid_hex};
 use std::path::PathBuf;
 
@@ -150,7 +150,9 @@ pub struct Program {
 impl Program {
     pub fn validate(&self) -> Result<()> {
         // Validate untrusted identities before including them in diagnostics.
-        for node in self.crates.values() {
+        check_name(&self.root).context("invalid root crate")?;
+        for (name, node) in &self.crates {
+            check_name(name).context("invalid lock entry")?;
             node.package.validate()?;
             node.source.validate()?;
         }
@@ -189,6 +191,7 @@ impl Program {
         );
         for (key, edge) in &node.dependencies {
             edge.request.validate(key)?;
+            check_name(&edge.to).context("invalid dependency target")?;
             node.source.check_request(&edge.request)?;
             if let Some(patch) = &edge.patch {
                 patch.validate(edge.request.name(key))?;

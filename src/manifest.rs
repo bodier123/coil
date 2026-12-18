@@ -392,6 +392,7 @@ impl Project {
     pub fn select(&self, name: Option<&str>) -> Result<&Member> {
         let choices = || self.members.keys().cloned().collect::<Vec<_>>().join(", ");
         if let Some(name) = name {
+            check_name(name)?;
             return self
                 .members
                 .get(name)

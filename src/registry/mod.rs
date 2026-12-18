@@ -101,6 +101,8 @@ pub fn releases(root: &Path, registry: &str, dir: &str, name: &str) -> Result<Ve
         pin.validate().with_context(|| file.display().to_string())?;
         let source = Source::Registry(pin);
         for (key, request) in &record.dependencies {
+            check_name(key)
+                .with_context(|| format!("{} [release.dependencies]", file.display()))?;
             request
                 .validate(key)
                 .and_then(|_| source.check_request(request))

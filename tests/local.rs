@@ -278,3 +278,24 @@ fn interrupting_a_lock_write_preserves_the_previous_file() {
     write(manifest, old);
     ok(root, &["lock", "--locked"]);
 }
+
+#[test]
+fn invalid_lock_identities_are_not_echoed_in_diagnostics() {
+    let dir = fixture();
+    let root = dir.path();
+    let lock = include_str!("../examples/diamond/Coil.lock");
+    let bad = "\"https://user:secret@example.invalid/repo\"";
+    for text in [
+        lock.replace("to = \"wire\"", &format!("to = {bad}")),
+        lock.replace("root = \"demo\"", &format!("root = {bad}")),
+        lock.replace("program.demo", &format!("program.{bad}")),
+        lock.replace("crates.wire", &format!("crates.{bad}")),
+    ] {
+        write(root.join("Coil.lock"), &text);
+        let message = err(root, &["lock"]);
+        assert!(
+            message.contains("Coil.lock") && !message.contains("secret"),
+            "{message}"
+        );
+    }
+}

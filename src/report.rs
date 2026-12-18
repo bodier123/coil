@@ -96,6 +96,7 @@ pub fn query(lock: &Lock, package: Option<&str>, why: Option<&str>, machine: boo
         }
         return Ok(());
     };
+    crate::manifest::check_name(name)?;
     let found: Vec<_> = programs
         .flat_map(|(member, graph)| explain(member, graph, name))
         .collect();

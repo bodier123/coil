@@ -730,3 +730,22 @@ fn patched_registry_must_satisfy_both_version_ranges() {
     ok(root, &["lock"]);
     assert!(ok(root, &["tree"]).contains("wire v1.1.0 (registry private)"));
 }
+
+#[test]
+fn invalid_index_dependency_names_are_not_printed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(root, "client={registry='local',version='1'}");
+    release(
+        root,
+        "local",
+        "client",
+        "1.0.0",
+        "[release.dependencies]\n'https://user:secret@example.invalid/x'={version='1',registry='local'}",
+    );
+    let error = err(root, &["lock"]);
+    assert!(
+        error.contains("client.toml") && !error.contains("secret"),
+        "{error}"
+    );
+}

@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::git::{Pin, Reference};
 use crate::graph::{Program, Source};
-use crate::manifest::{MAX_DOCUMENT, Manifest, Project, Spec, directory, parse, read_file};
+use crate::manifest::{
+    MAX_DOCUMENT, Manifest, Project, Spec, check_name, directory, parse, read_file,
+};
 
 const VERSION: u32 = 1;
 
@@ -60,6 +62,7 @@ impl Lock {
         ensure!(!self.programs.is_empty(), "lock has no programs");
         let mut archives = BTreeMap::new();
         for (name, program) in &self.programs {
+            check_name(name).context("invalid program name")?;
             program.validate()?;
             for node in program.crates.values() {
                 if let Source::Registry(pin) = &node.source {
@@ -117,6 +120,7 @@ impl Lock {
             }
         }
         if let Some(name) = update {
+            check_name(name)?;
             ensure!(
                 !refresh.is_empty()
                     || self
