@@ -684,3 +684,49 @@ fn resolving_many_archives_keeps_a_bounded_number_of_files_open() {
     );
     ok(root, &["fetch", "--locked", "--offline"]);
 }
+
+#[test]
+fn patch_changes_the_source_and_preserves_the_requested_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(
+        root,
+        "wire={version='1',registry='local'}\n[patch]\nwire={path='checkout'}",
+    );
+    let manifest = root.join("checkout/Coil.toml");
+    let version = |major| format!("[package]\nname='wire'\nversion='{major}.0.0'\n");
+    write(&manifest, version(2));
+    let conflict = err(root, &["lock"]);
+    for item in ["app -> wire", "^1", "checkout", "2.0.0"] {
+        assert!(conflict.contains(item), "{conflict}");
+    }
+    assert!(!root.join("Coil.lock").exists());
+    write(&manifest, version(1));
+    ok(root, &["lock"]);
+    let lock = root.join("Coil.lock");
+    let text = fs::read_to_string(&lock).unwrap();
+    let edited = text.replace(
+        "name = \"wire\", version = \"1.0.0\"",
+        "name = \"wire\", version = \"2.0.0\"",
+    );
+    assert_ne!(text, edited);
+    write(&manifest, version(2));
+    write(&lock, &edited);
+    assert!(err(root, &["fetch", "--locked"]).contains("does not satisfy"));
+    assert_eq!(fs::read_to_string(&lock).unwrap(), edited);
+}
+
+#[test]
+fn patched_registry_must_satisfy_both_version_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(
+        root,
+        "wire={version='1',registry='local'}\n[patch]\nwire={registry='private',version='>=1.1'}",
+    );
+    for version in ["1.0.0", "1.1.0", "2.0.0"] {
+        release(root, "private", "wire", version, "");
+    }
+    ok(root, &["lock"]);
+    assert!(ok(root, &["tree"]).contains("wire v1.1.0 (registry private)"));
+}

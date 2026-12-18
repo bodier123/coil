@@ -202,6 +202,12 @@ impl Program {
                 "{name} expects package '{}', found {target}",
                 edge.request.name(key)
             );
+            if let Some(range) = &edge.request.version {
+                ensure!(
+                    range.matches(&target.package.version),
+                    "{target} does not satisfy {name}'s requirement {range}"
+                );
+            }
             let matches = match edge.effective().spec()? {
                 Spec::Path(path) => {
                     node.source.relative(path, edge.patch.is_some())? == target.source

@@ -102,6 +102,81 @@ impl<F> Search<'_, F>
 where
     F: FnMut(&Node, &str, &Request, Option<&Request>) -> Result<Vec<Rc<Candidate>>>,
 {
+    fn choose(
+        &mut self,
+        program: &Program,
+        parent: &str,
+        alias: &str,
+        request: &Request,
+        route: &Route,
+        next: &mut usize,
+    ) -> Result<Rc<Candidate>> {
+        // A retained decision has the same incoming edge and prefix.
+        // Filter its version range once, even if many releases conflict.
+        if let Some(choice) = self.decisions.get(*next)
+            && choice.parent == parent
+            && choice.alias == alias
+        {
+            *next += 1;
+            return Ok(choice.options[choice.selected].clone());
+        }
+        let expected = request.name(alias);
+        let patch = self.patches.get(expected);
+        let mut options = (self.alternatives)(&program.crates[parent], alias, request, patch)
+            .map_err(|e| e.context(route.description()))?;
+        // A source replacement still has to meet the parent's declared range.
+        let mut proposed = None;
+        if patch.is_some()
+            && let Some(range) = &request.version
+        {
+            if options.len() == 1 {
+                proposed = Some(options[0].package.version.clone());
+            }
+            options.retain(|candidate| range.matches(&candidate.package.version));
+        }
+        let Some(first) = options.first().cloned() else {
+            let message = match proposed {
+                Some(version) => format!(
+                    "{}: patched {expected} v{version} does not satisfy {}",
+                    route.description(),
+                    request.reason()
+                ),
+                None => format!("no matching release for {}", route.description()),
+            };
+            return Err(Conflict {
+                message,
+                involved: route.packages.clone(),
+            }
+            .into());
+        };
+        if options.len() == 1 {
+            return Ok(first);
+        }
+        if let Some(existing) = program.crates.get(&first.package.emitted())
+            && options
+                .iter()
+                .all(|c| c.package.emitted() == existing.package.emitted())
+        {
+            // A shared crate has one possible identity. If none matches,
+            // let the regular collision diagnostic below explain both paths.
+            return Ok(options
+                .into_iter()
+                .find(|c| c.source == existing.source && c.package == existing.package)
+                .unwrap_or(first));
+        }
+        debug_assert_eq!(*next, self.decisions.len());
+        self.decisions.push(Decision {
+            package: expected.into(),
+            parent: parent.into(),
+            alias: alias.into(),
+            selected: 0,
+            options,
+            conflicts: BTreeSet::new(),
+        });
+        *next += 1;
+        Ok(first)
+    }
+
     fn attempt(&mut self, root: &Candidate) -> Result<Program> {
         let mut program = Program {
             root: root.package.emitted(),
@@ -110,11 +185,11 @@ where
         let mut paths = BTreeMap::new();
         let mut pending = Vec::new();
         let mut next = 0;
+        let preferred = self.preferred;
         let add = |program: &mut Program, candidate: &Candidate, pending: &mut Vec<_>| {
             let id = candidate.package.emitted();
             let mut dependencies: Vec<_> = candidate.dependencies.iter().rev().collect();
-            dependencies
-                .sort_by_key(|(key, _)| self.preferred.contains(&(id.as_str(), key.as_str())));
+            dependencies.sort_by_key(|(key, _)| preferred.contains(&(id.as_str(), key.as_str())));
             pending.extend(
                 dependencies
                     .into_iter()
@@ -143,55 +218,12 @@ where
             let patch = self.patches.get(expected);
             let mut route = paths[&parent].clone();
             route.packages.push(expected.to_owned());
-            route
-                .reasons
-                .push(format!("{expected} {}", patch.unwrap_or(&request).reason()));
-            // A retained decision has the same incoming edge and prefix.
-            // Filter its version range once, even if many releases conflict.
-            let selected = if let Some(choice) = self.decisions.get(next)
-                && choice.parent == parent
-                && choice.alias == alias
-            {
-                next += 1;
-                choice.options[choice.selected].clone()
-            } else {
-                let options =
-                    (self.alternatives)(&program.crates[&parent], &alias, &request, patch)
-                        .map_err(|e| e.context(route.description()))?;
-                let Some(first) = options.first().cloned() else {
-                    return Err(Conflict {
-                        message: format!("no matching release for {}", route.description()),
-                        involved: route.packages,
-                    }
-                    .into());
-                };
-                if options.len() == 1 {
-                    first
-                } else if let Some(existing) = program.crates.get(&first.package.emitted())
-                    && options
-                        .iter()
-                        .all(|c| c.package.emitted() == existing.package.emitted())
-                {
-                    // A shared crate has one possible identity. If none matches,
-                    // let the regular collision diagnostic below explain both paths.
-                    options
-                        .into_iter()
-                        .find(|c| c.source == existing.source && c.package == existing.package)
-                        .unwrap_or(first)
-                } else {
-                    debug_assert_eq!(next, self.decisions.len());
-                    self.decisions.push(Decision {
-                        package: expected.into(),
-                        parent: parent.clone(),
-                        alias: alias.clone(),
-                        selected: 0,
-                        options,
-                        conflicts: BTreeSet::new(),
-                    });
-                    next += 1;
-                    first
-                }
-            };
+            let mut reason = format!("{expected} {}", request.reason());
+            if let Some(replacement) = patch {
+                reason.push_str(&format!(" patched to {}", replacement.reason()));
+            }
+            route.reasons.push(reason);
+            let selected = self.choose(&program, &parent, &alias, &request, &route, &mut next)?;
             let id = selected.package.emitted();
             if matches!(selected.source, crate::graph::Source::Registry(_)) {
                 route
