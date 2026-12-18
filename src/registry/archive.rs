@@ -4,7 +4,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::{NamedTempFile, TempDir, TempPath};
 
 use super::Pin;
 use crate::manifest::{Package, directory, open_file};
@@ -12,7 +12,8 @@ use crate::store::{MAX_BYTES, MAX_FILES, owned, safe_file};
 
 pub struct Archive {
     pub dir: TempDir,
-    pending: Option<NamedTempFile>,
+    // Keep the path rather than one open descriptor per selected package.
+    pending: Option<TempPath>,
 }
 
 impl Archive {
@@ -35,33 +36,21 @@ impl Archive {
             let folder = directory(&registry, &format!("crates/{}", package.name))?;
             folder.join(format!("{}.tar", package.version))
         };
-        let mut bytes = Vec::new();
-        open_file(&path)?
-            .take(MAX_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        ensure!(bytes.len() as u64 <= MAX_BYTES, "archive exceeds 256 MiB");
-        let actual = hex::encode(Sha256::digest(&bytes));
-        ensure!(
-            pin.sha256 == actual,
-            "SHA-256 mismatch for {}: expected {}, got {actual}",
-            path.display(),
-            pin.sha256
-        );
-
+        let bytes = verified_bytes(&path, pin)?;
         // Extract the bytes we hashed, never a second read of a mutable path.
         let dir = tempfile::tempdir()?;
         extract(&bytes, dir.path())?;
         let pending = if cached.is_none() {
             let mut temp = NamedTempFile::new()?;
             temp.write_all(&bytes)?;
-            Some(temp)
+            Some(temp.into_temp_path())
         } else {
             None
         };
         Ok(Self { dir, pending })
     }
 
-    pub fn publish(&self, root: &Path, key: &str) -> Result<()> {
+    pub fn publish(&self, root: &Path, pin: &Pin) -> Result<()> {
         let Some(data) = &self.pending else {
             return Ok(());
         };
@@ -71,11 +60,28 @@ impl Archive {
         }
         let cache = directory(&base, "archives")?;
         let mut file = NamedTempFile::new_in(&cache)?;
-        io::copy(&mut data.reopen()?, &mut file)?;
+        file.write_all(&verified_bytes(data, pin)?)?;
         file.as_file().sync_all()?;
-        file.persist_noclobber(cache.join(key))?;
+        file.persist_noclobber(cache.join(pin.key()))?;
         Ok(())
     }
+}
+
+fn verified_bytes(path: &Path, pin: &Pin) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    open_file(path)?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= MAX_BYTES, "archive exceeds 256 MiB");
+    let actual = hex::encode(Sha256::digest(&bytes));
+    ensure!(
+        pin.sha256 == actual,
+        "SHA-256 mismatch for {}: expected {}, got {actual}",
+        path.display(),
+        pin.sha256
+    );
+
+    Ok(bytes)
 }
 
 fn extract(bytes: &[u8], dest: &Path) -> Result<()> {

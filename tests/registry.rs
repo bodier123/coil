@@ -650,3 +650,37 @@ fn targeted_update_can_move_an_earlier_siblings_shared_pin() {
     assert_eq!(ok(root, &["update", "client"]), proposal);
     ok(root, &["fetch", "--locked", "--offline"]);
 }
+
+#[test]
+fn resolving_many_archives_keeps_a_bounded_number_of_files_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut requests = String::new();
+    for i in 0..64 {
+        let name = format!("dep{i}");
+        release(root, "local", &name, "1.0.0", "");
+        requests.push_str(&format!("{name}={{registry='local',version='1'}}\n"));
+    }
+    project(root, &requests);
+    let output = std::process::Command::new("prlimit")
+        .current_dir(root)
+        .args([
+            "--nofile=32:32",
+            "--",
+            env!("CARGO_BIN_EXE_coil"),
+            "lock",
+            "--offline",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read_dir(root.join(".coil/archives")).unwrap().count(),
+        64
+    );
+    ok(root, &["fetch", "--locked", "--offline"]);
+}

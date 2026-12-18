@@ -87,7 +87,7 @@ pub struct Store<'a> {
     pub root: &'a Path,
     pub offline: bool,
     trees: BTreeMap<String, Tree>,
-    archives: BTreeMap<String, Archive>,
+    archives: BTreeMap<Pin, Archive>,
 }
 
 impl<'a> Store<'a> {
@@ -165,7 +165,7 @@ impl<'a> Store<'a> {
     pub fn archive_dir(&self, pin: &Pin) -> Result<PathBuf> {
         Ok(self
             .archives
-            .get(&pin.key())
+            .get(pin)
             .context("archive has not been fetched")?
             .dir
             .path()
@@ -173,11 +173,10 @@ impl<'a> Store<'a> {
     }
 
     pub fn unpack(&mut self, node: &Node, pin: &Pin) -> Result<()> {
-        let key = pin.key();
-        if !self.archives.contains_key(&key) {
+        if !self.archives.contains_key(pin) {
             let archive = Archive::open(self.root, pin, &node.package)
                 .with_context(|| format!("fetching {node}"))?;
-            self.archives.insert(key, archive);
+            self.archives.insert(pin.clone(), archive);
         }
         let manifest = Manifest::read(&self.archive_dir(pin)?)?;
         ensure!(
@@ -188,8 +187,8 @@ impl<'a> Store<'a> {
     }
 
     pub fn publish(&self, plan: &Lock) -> Result<()> {
-        for (key, archive) in &self.archives {
-            archive.publish(self.root, key)?;
+        for (pin, archive) in &self.archives {
+            archive.publish(self.root, pin)?;
         }
         let active: std::collections::BTreeSet<_> = plan
             .programs
