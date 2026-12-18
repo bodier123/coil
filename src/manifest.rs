@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -8,6 +10,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::git::{self, Reference};
 use crate::store::valid_hex;
+
+pub const MAX_DOCUMENT: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -74,7 +78,19 @@ pub fn parse<T: DeserializeOwned>(text: &str, path: &Path) -> Result<T> {
         let prefix = text.get(..pos).unwrap_or_default();
         let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
         let col = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
-        anyhow::anyhow!("{}:{line}:{col}: {}", path.display(), e.message())
+        // Serde also includes the offending string in type errors.
+        let message = e.message();
+        let message = if message.starts_with("invalid type: string") {
+            message.rsplit_once(", expected ").map_or_else(
+                || "invalid string value".into(),
+                |(_, ty)| format!("expected {ty}"),
+            )
+        } else if message.contains("://") || message.contains('@') {
+            "invalid value (omit credentials from URLs)".into()
+        } else {
+            message.to_owned()
+        };
+        anyhow::anyhow!("{}:{line}:{col}: {message}", path.display())
     })
 }
 
@@ -84,7 +100,7 @@ pub fn check_name(name: &str) -> Result<()> {
             && name
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
-        "invalid package name {name:?} (use letters, digits, '_' and '-', starting with a letter or '_')"
+        "invalid package name (use letters, digits, '_' and '-', starting with a letter or '_')"
     );
     Ok(())
 }
@@ -244,6 +260,7 @@ impl Manifest {
             ("patch", &manifest.patch),
         ] {
             for (key, dep) in deps {
+                check_name(key).with_context(|| format!("{} [{section}]", path.display()))?;
                 ensure!(
                     section != "patch" || dep.package.is_none(),
                     "{} [patch] {key}: a patch cannot rename a package",
@@ -257,16 +274,32 @@ impl Manifest {
     }
 }
 
-pub fn read_file(path: &Path) -> Result<String> {
-    let attr =
-        fs::symlink_metadata(path).with_context(|| format!("cannot read {}", path.display()))?;
-    ensure!(attr.is_file(), "{} must be a regular file", path.display());
+pub fn open_file(path: &Path) -> Result<File> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("cannot read {}", path.display()))?;
     ensure!(
-        attr.len() <= 8 * 1024 * 1024,
+        file.metadata()?.is_file(),
+        "{} must be a regular file",
+        path.display()
+    );
+    Ok(file)
+}
+
+pub fn read_file(path: &Path) -> Result<String> {
+    let mut text = String::new();
+    open_file(path)?
+        .take(MAX_DOCUMENT + 1)
+        .read_to_string(&mut text)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    ensure!(
+        text.len() as u64 <= MAX_DOCUMENT,
         "{} exceeds 8 MiB",
         path.display()
     );
-    fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))
+    Ok(text)
 }
 
 fn check_relative(path: &str) -> Result<()> {
@@ -275,7 +308,7 @@ fn check_relative(path: &str) -> Result<()> {
             && !path.contains(['\\', ':'])
             && !path.contains(char::is_control)
             && !Path::new(path).is_absolute(),
-        "expected a relative path, got {path:?}"
+        "expected a relative path"
     );
     Ok(())
 }
@@ -308,9 +341,13 @@ pub fn relative(base: &str, path: &str) -> Result<String> {
     })
 }
 
-pub fn directory(root: &Path, relative: &str) -> Result<PathBuf> {
+pub fn directory(root: &Path, path: &str) -> Result<PathBuf> {
+    ensure!(
+        relative(".", path)? == path,
+        "expected a normalized relative directory"
+    );
     let mut dir = root.to_owned();
-    for part in Path::new(relative).components() {
+    for part in Path::new(path).components() {
         if let Component::Normal(name) = part {
             dir.push(name);
             let metadata = fs::symlink_metadata(&dir)

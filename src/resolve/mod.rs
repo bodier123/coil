@@ -189,6 +189,7 @@ impl<'a, 'p> Resolver<'a, 'p> {
             &manifest.patch,
             self.update,
             |parent, alias, request, patch| {
+                parent.source.check_request(request)?;
                 let name = request.name(alias);
                 let source = match patch.unwrap_or(request).spec()? {
                     Spec::Path(path) => parent.source.relative(path, patch.is_some())?,

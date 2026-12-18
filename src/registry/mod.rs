@@ -11,9 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::graph::Source;
-use crate::manifest::{
-    Kind, Package, Request, Spec, check_name, directory, parse, read_file, relative,
-};
+use crate::manifest::{Kind, Package, Request, check_name, directory, parse, read_file, relative};
 use crate::resolve::Candidate;
 use crate::store::valid_hex;
 
@@ -101,19 +99,16 @@ pub fn releases(root: &Path, registry: &str, dir: &str, name: &str) -> Result<Ve
             sha256: record.sha256,
         };
         pin.validate().with_context(|| file.display().to_string())?;
+        let source = Source::Registry(pin);
         for (key, request) in &record.dependencies {
             request
                 .validate(key)
+                .and_then(|_| source.check_request(request))
                 .with_context(|| format!("{}: {key}", file.display()))?;
-            ensure!(
-                matches!(request.spec()?, Spec::Registry(..)),
-                "{}: registry packages may only request registry dependencies",
-                file.display()
-            );
         }
         releases.push(Candidate {
             package,
-            source: Source::Registry(pin),
+            source,
             dependencies: record.dependencies,
             yanked: record.yanked,
         });

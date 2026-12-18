@@ -40,6 +40,24 @@ impl fmt::Display for Source {
 }
 
 impl Source {
+    pub fn check_request(&self, request: &Request) -> Result<()> {
+        match self {
+            Self::Registry(_) => ensure!(
+                request.registry.is_some(),
+                "registry packages may only request registry dependencies"
+            ),
+            Self::Git { pin, .. } if !pin.url.starts_with("file:") => ensure!(
+                !request
+                    .git
+                    .as_deref()
+                    .is_some_and(|url| url.starts_with("file:")),
+                "a remote Git package cannot request a local repository"
+            ),
+            _ => (),
+        }
+        Ok(())
+    }
+
     pub fn relative(&self, path: &str, patched: bool) -> Result<Self> {
         // Overrides are always relative to the project manifest.
         if patched {
@@ -130,6 +148,11 @@ pub struct Program {
 
 impl Program {
     pub fn validate(&self) -> Result<()> {
+        // Validate untrusted identities before including them in diagnostics.
+        for node in self.crates.values() {
+            node.package.validate()?;
+            node.source.validate()?;
+        }
         let mut done = BTreeSet::new();
         self.visit(&self.root, &mut Vec::new(), &mut done)?;
         ensure!(
@@ -159,14 +182,13 @@ impl Program {
         );
         ensure!(stack.len() < 128, "dependency path exceeds 128 crates");
         stack.push(name);
-        node.package.validate()?;
         ensure!(
             node.package.emitted() == name,
             "wrong crate name for {node}"
         );
-        node.source.validate()?;
         for (key, edge) in &node.dependencies {
             edge.request.validate(key)?;
+            node.source.check_request(&edge.request)?;
             if let Some(patch) = &edge.patch {
                 patch.validate(edge.request.name(key))?;
             }

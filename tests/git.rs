@@ -284,3 +284,23 @@ fn remote_symlinks_cannot_escape_the_cache() {
     assert!(!root.join(".coil").exists());
     assert!(!root.join("Coil.lock").exists());
 }
+
+#[test]
+fn remote_dependencies_cannot_route_git_fetches_to_local_repositories() {
+    let project = diamond();
+    let root = project.path();
+    ok(root, &["lock"]);
+    let path = root.join("Coil.lock");
+    let lock = fs::read_to_string(&path).unwrap();
+    // Change both the incoming request and the pin. Its child still asks
+    // for file:remotes/wire, which only a local fixture may do.
+    write(
+        &path,
+        lock.replace("file:remotes/client", "https://example.invalid/client"),
+    );
+    let message = err(root, &["fetch", "--locked", "--offline"]);
+    assert!(
+        message.contains("cannot request a local repository"),
+        "{message}"
+    );
+}

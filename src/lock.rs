@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::git::{Pin, Reference};
 use crate::graph::{Program, Source};
-use crate::manifest::{Manifest, Spec, directory, parse, read_file};
+use crate::manifest::{MAX_DOCUMENT, Manifest, Spec, directory, parse, read_file};
 
 const VERSION: u32 = 1;
 
@@ -191,7 +191,8 @@ impl Lock {
         out
     }
 
-    fn encode(&self) -> Result<String> {
+    pub fn encode(&self) -> Result<String> {
+        self.validate()?;
         let mut out = format!("version = {}\n", self.version);
         // Keep the request and its target on the same line so diffs stay local.
         for (name, program) in &self.programs {
@@ -209,12 +210,11 @@ impl Lock {
                 }
             }
         }
+        ensure!(out.len() as u64 <= MAX_DOCUMENT, "Coil.lock exceeds 8 MiB");
         Ok(out)
     }
 
-    pub fn write(&self, root: &Path) -> Result<()> {
-        self.validate()?;
-        let contents = self.encode()?;
+    pub fn write(root: &Path, contents: &str) -> Result<()> {
         let mut file = tempfile::NamedTempFile::new_in(root)?;
         file.write_all(contents.as_bytes())?;
         file.as_file().sync_all()?;

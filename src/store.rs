@@ -9,7 +9,7 @@ use tempfile::TempDir;
 
 use crate::graph::{Node, Source};
 use crate::lock::Lock;
-use crate::manifest::{Manifest, directory, read_file, relative};
+use crate::manifest::{Manifest, directory, open_file, read_file, relative};
 use crate::registry::{Archive, Pin};
 
 const OWNER: &str = "rattle-coil v1\n";
@@ -216,13 +216,13 @@ pub fn digest_tree(root: &Path, copy_to: Option<&Path>) -> Result<String> {
                 continue;
             }
             ensure!(ty.is_file(), "non-regular file in source: {name}");
-            let len = entry.metadata()?.len();
+            let mut file = open_file(&entry.path())?;
+            let len = file.metadata()?.len();
             ensure!(len <= MAX_BYTES - size, "source exceeds {MAX_BYTES} bytes");
             size += len;
             hash.update((name.len() as u64).to_le_bytes());
             hash.update(name.as_bytes());
             hash.update(len.to_le_bytes());
-            let mut file = File::open(entry.path())?;
             let mut buf = [0; 32 * 1024];
             let mut dest = copy_to
                 .map(|base| -> io::Result<_> {

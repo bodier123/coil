@@ -57,7 +57,7 @@ impl Pin {
 pub fn check_url(url: &str) -> Result<()> {
     if let Some(path) = url.strip_prefix("file:") {
         ensure!(
-            path != "." && relative(".", path)? == path,
+            path != "." && !path.contains(['?', '@', '#']) && relative(".", path)? == path,
             "expected file: followed by a project-relative Git path"
         );
         return Ok(());

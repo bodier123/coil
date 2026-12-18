@@ -202,9 +202,10 @@ fn execute(cli: Cli) -> Result<ExitCode> {
     );
     if !dry_run {
         plan.check_local(&root)?;
+        let contents = changed.then(|| plan.encode()).transpose()?;
         store.publish(&plan)?;
-        if changed {
-            plan.write(&root).context("cannot write Coil.lock")?;
+        if let Some(contents) = contents {
+            Lock::write(&root, &contents).context("cannot write Coil.lock")?;
         }
     }
     if let Some(options) = build {

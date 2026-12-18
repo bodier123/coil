@@ -180,3 +180,46 @@ fn refuses_corrupt_or_unreadable_lock_before_resolution() {
         "{message}"
     );
 }
+
+#[test]
+fn malformed_values_cannot_leak_credentials_in_diagnostics() {
+    let dir = fixture();
+    let root = dir.path();
+    let url = "https://user:secret@example.invalid/project";
+    for invalid in [
+        format!("'{url}'"),
+        format!("{{ path = '{url}' }}"),
+        format!("{{ git = ['{url}'] }}"),
+        format!("{{ git = 'file:{url}' }}"),
+        format!("{{ '{url}' = true }}"),
+    ] {
+        write(
+            root.join("Coil.toml"),
+            format!("[package]\nname='demo'\nversion='0.1.0'\n[dependencies]\nclient={invalid}"),
+        );
+        let message = err(root, &["lock"]);
+        assert!(
+            message.contains("Coil.toml") && !message.contains("secret"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn a_lock_or_manifest_cannot_point_outside_the_project() {
+    let dir = fixture();
+    let root = dir.path();
+    let other = fixture();
+    ok(other.path(), &["lock"]);
+    symlink(other.path().join("Coil.lock"), root.join("Coil.lock")).unwrap();
+    assert!(err(root, &["lock"]).contains("Coil.lock"));
+    fs::remove_file(root.join("Coil.lock")).unwrap();
+    fs::remove_file(root.join("client/Coil.toml")).unwrap();
+    symlink(
+        other.path().join("client/Coil.toml"),
+        root.join("client/Coil.toml"),
+    )
+    .unwrap();
+    assert!(err(root, &["lock"]).contains("client/Coil.toml"));
+    assert!(!root.join("Coil.lock").exists());
+}

@@ -373,3 +373,22 @@ fn a_removed_index_record_does_not_silently_upgrade_a_pin() {
     assert_eq!(lock, fs::read(root.join("Coil.lock")).unwrap());
     assert!(ok(root, &["update", "wire"]).contains("wire v1.1.0"));
 }
+
+#[test]
+fn an_index_cannot_introduce_local_paths_or_git_fetches() {
+    for dep in ["path='src'", "git='https://example.invalid/wire'"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        project(root, "client={version='*', registry='local'}");
+        release(
+            root,
+            "local",
+            "client",
+            "1.0.0",
+            &format!("[release.dependencies]\nwire={{{dep}}}"),
+        );
+        let message = err(root, &["lock", "--offline"]);
+        assert!(message.contains("only request registry"), "{message}");
+        assert!(!root.join(".coil").exists());
+    }
+}

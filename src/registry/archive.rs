@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use tempfile::{NamedTempFile, TempDir};
 
 use super::Pin;
-use crate::manifest::{Package, directory};
+use crate::manifest::{Package, directory, open_file};
 use crate::store::{MAX_BYTES, MAX_FILES, owned, safe_file};
 
 pub struct Archive {
@@ -35,15 +35,8 @@ impl Archive {
             let folder = directory(&registry, &format!("crates/{}", package.name))?;
             folder.join(format!("{}.tar", package.version))
         };
-        ensure!(
-            fs::symlink_metadata(&path)
-                .with_context(|| format!("cannot open {}", path.display()))?
-                .is_file(),
-            "archive must be a regular file: {}",
-            path.display()
-        );
         let mut bytes = Vec::new();
-        File::open(&path)?
+        open_file(&path)?
             .take(MAX_BYTES + 1)
             .read_to_end(&mut bytes)?;
         ensure!(bytes.len() as u64 <= MAX_BYTES, "archive exceeds 256 MiB");
