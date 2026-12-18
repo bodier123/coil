@@ -542,7 +542,7 @@ fn runs_independent_workspace_binaries_with_the_same_output_name() {
         );
     }
     for (package, expected) in [("current", b"2\n"), ("legacy", b"1\n")] {
-        let bin = root.join(".coil/build/bin").join(package);
+        let bin = root.join(".coil/build/dev/verified").join(package);
         assert_eq!(
             std::process::Command::new(bin).output().unwrap().stdout,
             expected

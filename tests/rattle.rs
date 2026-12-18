@@ -29,7 +29,7 @@ fn analyze_git_program_offline() {
     fs::rename(root.join("remotes"), root.join("unavailable")).unwrap();
     let output = build(root, &["build", "--analyze", "--locked", "--offline"]);
     assert!(String::from_utf8_lossy(&output.stderr).contains("no compilation or verification"));
-    assert!(!root.join(".coil/build/bin/demo").exists());
+    assert!(!root.join(".coil/build/dev/verified/demo").exists());
 }
 
 #[test]
@@ -47,8 +47,19 @@ fn git_program_survives_conflicting_release() {
     fs::rename(root.join("remotes"), root.join("unavailable")).unwrap();
     let output = build(root, &["build", "--locked", "--offline", "-j2"]);
     assert!(String::from_utf8_lossy(&output.stderr).contains("Built verified executable"));
+    // Lose one of Bazel's outputs and corrupt the copy intended for users.
+    let generated = root
+        .join(".coil/build/project/bazel-bin/crates/demo/demo")
+        .canonicalize()
+        .unwrap();
+    assert!(generated.starts_with(root.join(".coil/build/out")));
+    fs::remove_file(generated).unwrap();
+    let published = root.join(".coil/build/dev/verified/demo");
+    let bytes = fs::read(&published).unwrap();
+    write(&published, b"truncated");
     let run = ["run", "--locked", "--offline", "-j2"];
     assert_eq!(build(root, &run).stdout, b"7 7\n");
+    assert_eq!(fs::read(&published).unwrap(), bytes);
     fs::rename(root.join("unavailable"), root.join("remotes")).unwrap();
     assert_eq!(ok(root, &["update", "client", "--dry-run"]), "No changes\n");
     conflict(root);
@@ -103,4 +114,143 @@ fn proof_failure_and_test_failure_do_not_look_like_success() {
         message.contains("wire") && message.contains("goal"),
         "{message}"
     );
+}
+
+#[test]
+#[ignore = "requires a pinned Rattle checkout and Bazel's repository cache"]
+fn explains_analysis_changes_and_rejects_a_cold_cache() {
+    let dir = support::fixture();
+    let root = dir.path();
+    ok(root, &["lock"]);
+    let opts = [
+        "build",
+        "--analyze",
+        "--locked",
+        "--offline",
+        "--explain",
+        "--json",
+        "-j2",
+    ];
+    let cache = tempfile::tempdir().unwrap();
+    let failed = coil(root)
+        .args(opts)
+        .env("COIL_BAZEL_ROOT", cache.path())
+        .output()
+        .unwrap();
+    let diagnostic = String::from_utf8_lossy(&failed.stderr);
+    assert_eq!(failed.status.code(), Some(32), "{diagnostic}");
+    assert!(
+        diagnostic.contains("repository cache") && failed.stdout.is_empty(),
+        "{diagnostic}"
+    );
+    let record = root.join(".coil/build/traces/demo.analysis.json");
+    assert!(!record.exists());
+    let first = build(root, &opts);
+    let report: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(report["action"], "analyze");
+    assert!(report["verification"].is_null() && report["executable"].is_null());
+    assert!(record.exists());
+    write(root.join("wire/src/lib.rt"), "pub fn version() -> u8 { 8 }");
+    let changed = build(root, &opts);
+    let message = String::from_utf8_lossy(&changed.stderr);
+    assert!(
+        message.contains("Changed input: wire/src") && !message.contains("Changed input: demo/src"),
+        "{message}"
+    );
+}
+
+#[test]
+#[ignore = "requires the bootstrapped Rattle compiler and Bazel's repository cache"]
+fn concurrent_runs_execute_their_own_snapshots() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::Stdio;
+    let dir = support::fixture();
+    let root = dir.path();
+    ok(root, &["lock"]);
+    let run = ["run", "--locked", "--offline", "--explain", "-j2"];
+    let mut first = coil(root)
+        .args(run)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut log = BufReader::new(first.stderr.take().unwrap());
+    let mut diagnostic = String::new();
+    // --explain runs after staging and before starting Bazel.
+    while !diagnostic.contains("No previous successful") {
+        assert!(log.read_line(&mut diagnostic).unwrap() > 0, "{diagnostic}");
+    }
+    assert!(matches!(
+        fs::File::open(root).unwrap().try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    write(root.join("wire/src/lib.rt"), "pub fn version() -> u8 { 8 }");
+    let second = coil(root)
+        .args(run)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    log.read_to_string(&mut diagnostic).unwrap();
+    let first = first.wait_with_output().unwrap();
+    let second = second.wait_with_output().unwrap();
+    assert!(first.status.success(), "{diagnostic}");
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(first.stdout, b"7 7\n");
+    assert_eq!(second.stdout, b"8 8\n");
+}
+
+#[test]
+#[ignore = "requires the bootstrapped Rattle compiler and Bazel's repository cache"]
+fn library_and_binary_modes_produce_distinct_outputs() {
+    let dir = support::fixture();
+    let root = dir.path();
+    let library = root.join("wire");
+    ok(&library, &["lock"]);
+    let opts = [
+        "build",
+        "--locked",
+        "--offline",
+        "--json",
+        "--explain",
+        "-j2",
+    ];
+    let lib = build(&library, &opts);
+    let report: serde_json::Value = serde_json::from_slice(&lib.stdout).unwrap();
+    assert_eq!(report["action"], "library");
+    assert_eq!(report["verification"], "verified");
+    assert!(report["executable"].is_null());
+    ok(root, &["lock"]);
+    let mut flags = opts.to_vec();
+    for (profile, mode, extra) in [
+        ("dev", "verified", None),
+        ("release", "verified", Some("--release")),
+        ("release", "unverified", Some("--unproved")),
+    ] {
+        flags.extend(extra);
+        let result = build(root, &flags);
+        let diagnostic = String::from_utf8_lossy(&result.stderr);
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let artifact = root
+            .join(".coil/build")
+            .join(profile)
+            .join(mode)
+            .join("demo");
+        assert_eq!(report["profile"], profile);
+        assert_eq!(report["verification"], mode);
+        assert_eq!(report["executable"], artifact.to_str().unwrap());
+        assert!(artifact.is_file());
+        if mode == "unverified" {
+            assert!(
+                diagnostic.contains("Changed input: verification")
+                    && diagnostic.contains("no safety guarantees")
+            );
+        } else if profile == "release" {
+            assert!(diagnostic.contains("Changed input: profile"));
+        }
+    }
 }

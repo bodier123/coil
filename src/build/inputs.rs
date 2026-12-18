@@ -132,6 +132,9 @@ pub fn generate(
         toolchain.join(".bazelversion"),
         project.join(".bazelversion"),
     )?;
+    for file in ["MODULE.bazel", "MODULE.bazel.lock"] {
+        inputs.insert(file.into(), super::digest(&project.join(file))?);
+    }
     symlink(toolchain, project.join("toolchain"))?;
 
     for (name, node) in &program.crates {

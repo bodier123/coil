@@ -29,7 +29,7 @@ struct Cli {
     /// Directory containing Coil.toml
     #[arg(short = 'C', value_name = "DIR", global = true, default_value = ".")]
     directory: PathBuf,
-    /// Emit JSON for tree, why, lock, update, fetch or clean
+    /// Emit a JSON report on stdout (except for run)
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -155,12 +155,8 @@ fn execute(cli: Cli) -> Result<ExitCode> {
     ensure!(root.is_dir(), "{} is not a directory", root.display());
 
     ensure!(
-        !cli.json
-            || !matches!(
-                cli.command,
-                Command::Build { .. } | Command::Test { .. } | Command::Run { .. }
-            ),
-        "--json is supported by tree, why, lock, update, fetch and clean"
+        !cli.json || !matches!(cli.command, Command::Run { .. }),
+        "run reserves stdout for the program. Use 'coil build --json' for a report"
     );
     let mut build = None;
     let mut fetch = None;
@@ -290,7 +286,7 @@ fn execute(cli: Cli) -> Result<ExitCode> {
     }
     if let Some(options) = build {
         let program = &plan.programs[selected.unwrap()];
-        return build::execute(&store, program, options, guard);
+        return build::execute(&store, program, options, guard, cli.json);
     }
     if let Some(name) = update {
         report::update(
