@@ -100,6 +100,7 @@ impl Source {
 pub struct Edge {
     pub to: String,
     pub request: Request,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub patch: Option<Request>,
 }
 
@@ -244,40 +245,6 @@ impl Program {
         }
         let mut out = String::new();
         show(self, &self.root, &mut BTreeSet::new(), 0, &mut out);
-        out
-    }
-
-    pub fn why(&self, name: &str) -> String {
-        // One shortest path per incoming edge. The number of all paths can be exponential.
-        let mut pending = std::collections::VecDeque::from([(&self.root, self.root.clone())]);
-        let mut seen = BTreeSet::new();
-        let mut out = String::new();
-        while let Some((id, path)) = pending.pop_front() {
-            let node = &self.crates[id];
-            if node.package.name == name || id == name {
-                if out.is_empty() {
-                    out.push_str(&format!("{node}\n"));
-                }
-                out.push_str(&format!("  {path}\n"));
-            }
-            if seen.insert(id) {
-                for edge in node.dependencies.values() {
-                    let mut child = format!("{path} -> {}", edge.to);
-                    if edge.to == name || self.crates[&edge.to].package.name == name {
-                        child += &format!(
-                            " ({}{})",
-                            edge.effective().reason(),
-                            if edge.patch.is_some() {
-                                ", patched"
-                            } else {
-                                ""
-                            }
-                        );
-                    }
-                    pending.push_back((&edge.to, child));
-                }
-            }
-        }
         out
     }
 }

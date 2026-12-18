@@ -5,6 +5,7 @@ mod lock;
 mod manifest;
 mod offline;
 mod registry;
+mod report;
 mod resolve;
 mod store;
 
@@ -14,6 +15,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
+use serde_json::json;
 
 use crate::build::{Options, Task};
 use crate::lock::Lock;
@@ -27,6 +29,9 @@ struct Cli {
     /// Directory containing Coil.toml
     #[arg(short = 'C', value_name = "DIR", global = true, default_value = ".")]
     directory: PathBuf,
+    /// Emit JSON for tree, why, lock, update, fetch or clean
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -124,28 +129,12 @@ fn checked_lock(root: &Path) -> Result<(Lock, Project)> {
     Ok((lock, project))
 }
 
-fn query(root: &Path, package: Option<&str>, why: Option<&str>) -> Result<ExitCode> {
+fn query(root: &Path, package: Option<&str>, why: Option<&str>, machine: bool) -> Result<ExitCode> {
     let (lock, project) = checked_lock(root)?;
     if package.is_some() {
         project.select(package)?;
     }
-    let mut text = String::new();
-    for (name, program) in &lock.programs {
-        if package.is_some_and(|selected| name != selected) {
-            continue;
-        }
-        text += &match why {
-            Some(target) => program.why(target),
-            None => program.tree(),
-        };
-    }
-    if let Some(name) = why {
-        ensure!(
-            !text.is_empty(),
-            "no package or crate named '{name}' in the selected programs"
-        );
-    }
-    print!("{text}");
+    report::query(&lock, package, why, machine)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -165,6 +154,14 @@ fn execute(cli: Cli) -> Result<ExitCode> {
         .with_context(|| format!("cannot open {}", cli.directory.display()))?;
     ensure!(root.is_dir(), "{} is not a directory", root.display());
 
+    ensure!(
+        !cli.json
+            || !matches!(
+                cli.command,
+                Command::Build { .. } | Command::Test { .. } | Command::Run { .. }
+            ),
+        "--json is supported by tree, why, lock, update, fetch and clean"
+    );
     let mut build = None;
     let mut fetch = None;
     let (mode, dry_run, update) = match cli.command {
@@ -194,8 +191,14 @@ fn execute(cli: Cli) -> Result<ExitCode> {
             (mode, false, None)
         }
         Command::Lock { mode, .. } if mode.locked => {
-            checked_lock(&root)?;
-            eprintln!("Coil.lock is up to date");
+            let (lock, _) = checked_lock(&root)?;
+            if cli.json {
+                report::json(json!({
+                    "programs": lock.programs, "changed": false, "dry_run": false, "rejected": {}
+                }))?;
+            } else {
+                eprintln!("Coil.lock is up to date");
+            }
             return Ok(ExitCode::SUCCESS);
         }
         Command::Lock { mode, dry_run } => (mode, dry_run, None),
@@ -215,11 +218,17 @@ fn execute(cli: Cli) -> Result<ExitCode> {
             dry_run,
             Some(name),
         ),
-        Command::Tree { package } => return query(&root, package.as_deref(), None),
-        Command::Why { name, package } => return query(&root, package.as_deref(), Some(&name)),
+        Command::Tree { package } => return query(&root, package.as_deref(), None, cli.json),
+        Command::Why { name, package } => {
+            return query(&root, package.as_deref(), Some(&name), cli.json);
+        }
         Command::Clean { dry_run } => {
             let _guard = project_guard(&root, dry_run)?;
-            if store::clean(&root, dry_run)? {
+            let clean = store::clean(&root, dry_run)?;
+            if cli.json {
+                let paths: Vec<_> = clean.then_some(".coil/build").into_iter().collect();
+                report::json(json!({ "dry_run": dry_run, "paths": paths }))?;
+            } else if clean {
                 let action = if dry_run { "Would remove" } else { "Removed" };
                 println!("{action} .coil/build");
             } else {
@@ -251,7 +260,10 @@ fn execute(cli: Cli) -> Result<ExitCode> {
         offline::enforce()?;
     }
     let mut store = Store::new(&root, mode.offline);
-    let plan = Resolver::new(
+    let resolve::Resolution {
+        lock: plan,
+        rejected,
+    } = Resolver::new(
         &mut store,
         previous.as_ref(),
         mode.locked,
@@ -271,16 +283,35 @@ fn execute(cli: Cli) -> Result<ExitCode> {
             Lock::write(&root, &contents).context("cannot write Coil.lock")?;
         }
     }
+    if !cli.json {
+        for (member, reason) in &rejected {
+            eprintln!("Skipped a candidate for {member} because {reason}");
+        }
+    }
     if let Some(options) = build {
         let program = &plan.programs[selected.unwrap()];
         return build::execute(&store, program, options, guard);
     }
     if let Some(name) = update {
-        print!("{}", plan.changes(previous.as_ref().unwrap(), &name));
+        report::update(
+            previous.as_ref().unwrap(),
+            &plan,
+            &name,
+            &rejected,
+            dry_run,
+            cli.json,
+        )?;
+    } else if cli.json {
+        let programs = plan
+            .programs
+            .iter()
+            .filter(|(name, _)| selected.is_none_or(|member| member == *name))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        report::json(json!({
+            "programs": programs, "dry_run": dry_run, "changed": changed, "rejected": rejected
+        }))?;
     } else if dry_run {
-        for program in plan.programs.values() {
-            print!("{}", program.tree());
-        }
+        report::query(&plan, None, None, false)?;
     } else if changed {
         let count: usize = plan.programs.values().map(|p| p.crates.len()).sum();
         eprintln!("Locked {count} packages");

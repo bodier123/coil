@@ -59,7 +59,7 @@ pub fn solve<F>(
     patches: &BTreeMap<String, Request>,
     update: Option<&str>,
     alternatives: F,
-) -> Result<Program>
+) -> Result<(Program, Option<String>)>
 where
     F: FnMut(&Node, &str, &Request, Option<&Request>) -> Result<Vec<Rc<Candidate>>>,
 {
@@ -72,7 +72,7 @@ where
     let mut first = None;
     loop {
         let failure = match search.attempt(root) {
-            Ok(program) => return Ok(program),
+            Ok(program) => return Ok((program, first)),
             Err(error) => error.downcast::<Conflict>()?,
         };
         let mut involved = BTreeSet::from_iter(failure.involved);
@@ -179,6 +179,13 @@ where
             };
             let selected = &options[choice];
             let id = selected.package.emitted();
+            if matches!(selected.source, crate::graph::Source::Registry(_)) {
+                route
+                    .reasons
+                    .last_mut()
+                    .unwrap()
+                    .push_str(&format!(" selected v{}", selected.package.version));
+            }
             ensure!(
                 selected.package.name == expected,
                 "{}: {}/Coil.toml declares package '{}'",

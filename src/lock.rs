@@ -176,39 +176,6 @@ impl Lock {
         Ok(())
     }
 
-    pub fn changes(&self, old: &Lock, requested: &str) -> String {
-        let mut out = String::new();
-        for (name, program) in &self.programs {
-            let before = &old.programs[name];
-            if self.programs.len() > 1 && program != before {
-                writeln!(out, "{name}").unwrap();
-            }
-            for (id, node) in &program.crates {
-                if let Some(prev) = before.crates.get(id) {
-                    if prev.source != node.source || prev.package != node.package {
-                        let why = if node.package.name == requested {
-                            "requested"
-                        } else {
-                            "required"
-                        };
-                        out.push_str(&format!("  {prev} -> {node} ({why})\n"));
-                    }
-                } else {
-                    out.push_str(&format!("  + {node}\n"));
-                }
-            }
-            for (id, node) in &before.crates {
-                if !program.crates.contains_key(id) {
-                    out.push_str(&format!("  - {node}\n"));
-                }
-            }
-        }
-        if out.is_empty() {
-            out.push_str("No changes\n");
-        }
-        out
-    }
-
     pub fn encode(&self) -> Result<String> {
         self.validate()?;
         let mut out = format!("version = {}\n", self.version);

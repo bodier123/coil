@@ -159,6 +159,14 @@ fn conservative_updates_release_only_what_is_needed() {
         "{dry}"
     );
     assert_eq!(fs::read(root.join("Coil.lock")).unwrap(), initial);
+    let report: serde_json::Value =
+        serde_json::from_str(&ok(root, &["update", "client", "--dry-run", "--json"])).unwrap();
+    let changes = report["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0]["reason"], "requested");
+    assert_eq!(changes[1]["before"]["package"]["version"], "1.0.0");
+    assert_eq!(changes[1]["after"]["package"]["version"], "2.0.0");
+    assert_eq!(changes[1]["reason"], "required by client (^2 from local)");
     assert_eq!(dry, ok(root, &["update", "client"]));
     assert!(ok(root, &["tree"]).contains("other v1.0.0"));
 }
@@ -566,4 +574,31 @@ fn a_workspace_lock_cannot_assign_two_digests_to_one_release() {
     write(&lock, toml::to_string(&text).unwrap());
     let error = err(root, &["fetch", "--locked", "--offline"]);
     assert!(error.contains("inconsistent archive pins"), "{error}");
+}
+
+#[test]
+fn explains_the_rejected_newest_parent_on_a_no_op_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    diamond(root, false);
+    app(root, "^1");
+    ok(root, &["lock"]);
+    let before = fs::read(root.join("Coil.lock")).unwrap();
+    let result = coil(root)
+        .args(["update", "client", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let text = String::from_utf8(result.stderr).unwrap();
+    let report: serde_json::Value =
+        serde_json::from_str(&ok(root, &["update", "client", "--dry-run", "--json"])).unwrap();
+    assert_eq!(report["changes"], serde_json::json!([]));
+    let reason = report["rejected"]["app"].as_str().unwrap();
+    for phrase in ["v1.1.0", "app -> client -> wire", "app -> parser -> wire"] {
+        assert!(
+            reason.contains(phrase) && text.contains(phrase),
+            "{reason} / {text}"
+        );
+    }
+    assert_eq!(fs::read(root.join("Coil.lock")).unwrap(), before);
 }

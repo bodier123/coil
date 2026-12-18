@@ -223,3 +223,34 @@ fn a_lock_or_manifest_cannot_point_outside_the_project() {
     assert!(err(root, &["lock"]).contains("client/Coil.toml"));
     assert!(!root.join("Coil.lock").exists());
 }
+
+#[test]
+fn machine_readable_queries_preserve_edges_without_writing_the_project() {
+    use serde_json::{Value, json};
+    let dir = fixture();
+    let root = dir.path();
+    let command = |args: &[&str]| -> Value { serde_json::from_str(&ok(root, args)).unwrap() };
+    let plan = command(&["lock", "--dry-run", "--json"]);
+    assert_eq!(plan["version"], 1);
+    assert_eq!(plan["dry_run"], true);
+    assert_eq!(plan["changed"], true);
+    assert!(!root.join("Coil.lock").exists() && !root.join(".coil").exists());
+    let lock = command(&["--json", "lock"]);
+    let tree = command(&["tree", "--json"]);
+    assert_eq!(plan["programs"], lock["programs"]);
+    assert_eq!(tree["programs"], lock["programs"]);
+    assert_eq!(command(&["--json", "fetch", "--locked"])["changed"], false);
+    assert_eq!(command(&["--json", "lock", "--locked"])["changed"], false);
+    let why = command(&["why", "wire", "--json"]);
+    let paths = &why["matches"][0]["paths"];
+    for (index, parent) in ["client", "parser"].iter().enumerate() {
+        assert_eq!(paths[index]["path"], json!(["demo", parent, "wire"]));
+        assert_eq!(paths[index]["edge"]["request"], json!({"path":"../wire"}));
+    }
+    assert!(!why.to_string().contains(root.to_str().unwrap()));
+    assert_eq!(
+        command(&["clean", "--json", "--dry-run"])["paths"],
+        json!([])
+    );
+    assert!(!root.join(".coil").exists());
+}

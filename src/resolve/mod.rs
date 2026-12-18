@@ -37,6 +37,11 @@ impl Candidate {
     }
 }
 
+pub struct Resolution {
+    pub lock: Lock,
+    pub rejected: BTreeMap<String, String>,
+}
+
 pub struct Resolver<'a, 'p> {
     store: &'a mut Store<'p>,
     previous: Option<&'a Lock>,
@@ -168,7 +173,8 @@ impl<'a, 'p> Resolver<'a, 'p> {
         Ok(preferred)
     }
 
-    pub fn resolve(&mut self, project: &Project, selected: Option<&str>) -> Result<Lock> {
+    pub fn resolve(&mut self, project: &Project, selected: Option<&str>) -> Result<Resolution> {
+        let mut rejected = BTreeMap::new();
         let mut programs = BTreeMap::new();
         for (name, member) in &project.members {
             let old = self.previous.and_then(|lock| lock.programs.get(name));
@@ -187,10 +193,16 @@ impl<'a, 'p> Resolver<'a, 'p> {
                 yanked: false,
             });
             self.exact.insert(root.source.clone(), root.clone());
-            let program = self.program(&root, project, old)?;
+            let (program, conflict) = self.program(&root, project, old)?;
+            if let Some(reason) = conflict {
+                rejected.insert(name.clone(), reason);
+            }
             programs.insert(name.clone(), program);
         }
-        Ok(Lock::new(programs))
+        Ok(Resolution {
+            lock: Lock::new(programs),
+            rejected,
+        })
     }
 
     fn program(
@@ -198,8 +210,8 @@ impl<'a, 'p> Resolver<'a, 'p> {
         root: &Candidate,
         project: &Project,
         old: Option<&Program>,
-    ) -> Result<Program> {
-        let program = solve::solve(
+    ) -> Result<(Program, Option<String>)> {
+        let (program, conflict) = solve::solve(
             root,
             &project.patch,
             self.update,
@@ -269,6 +281,6 @@ impl<'a, 'p> Resolver<'a, 'p> {
                 }
             }
         }
-        Ok(program)
+        Ok((program, conflict))
     }
 }

@@ -115,6 +115,7 @@ impl Case {
                 })
                 .collect())
         })
+        .map(|(graph, _)| graph)
     }
 }
 
