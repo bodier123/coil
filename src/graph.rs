@@ -247,7 +247,7 @@ impl Program {
         out
     }
 
-    pub fn why(&self, name: &str) -> Result<String> {
+    pub fn why(&self, name: &str) -> String {
         // One shortest path per incoming edge. The number of all paths can be exponential.
         let mut pending = std::collections::VecDeque::from([(&self.root, self.root.clone())]);
         let mut seen = BTreeSet::new();
@@ -278,10 +278,6 @@ impl Program {
                 }
             }
         }
-        ensure!(
-            !out.is_empty(),
-            "no package or crate named '{name}' in this program"
-        );
-        Ok(out)
+        out
     }
 }

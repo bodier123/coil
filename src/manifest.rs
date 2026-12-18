@@ -13,17 +13,41 @@ use crate::store::valid_hex;
 
 pub const MAX_DOCUMENT: u64 = 8 * 1024 * 1024;
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub package: Package,
-    pub toolchain: Option<Toolchain>,
-    #[serde(default)]
     pub dependencies: BTreeMap<String, Request>,
-    #[serde(default)]
+}
+
+pub struct Member {
+    pub path: String,
+    pub manifest: Manifest,
+}
+
+pub struct Project {
+    pub members: BTreeMap<String, Member>,
+    pub toolchain: Option<Toolchain>,
     pub patch: BTreeMap<String, Request>,
-    #[serde(default)]
     pub registries: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Document {
+    package: Option<Package>,
+    workspace: Option<Workspace>,
+    toolchain: Option<Toolchain>,
+    #[serde(default)]
+    dependencies: BTreeMap<String, Request>,
+    #[serde(default)]
+    patch: BTreeMap<String, Request>,
+    #[serde(default)]
+    registries: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Workspace {
+    members: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -231,8 +255,8 @@ impl Request {
     }
 }
 
-impl Manifest {
-    pub fn read(dir: &Path) -> Result<Self> {
+impl Document {
+    fn read(dir: &Path) -> Result<Self> {
         let path = dir.join("Coil.toml");
         let text = read_file(&path)?;
         let manifest: Self = parse(&text, &path)?;
@@ -251,10 +275,22 @@ impl Manifest {
                 path.display()
             );
         }
-        manifest
-            .package
-            .validate()
-            .with_context(|| format!("{} [package]", path.display()))?;
+        ensure!(
+            manifest.package.is_some() != manifest.workspace.is_some(),
+            "{}: expected either [package] or [workspace]",
+            path.display()
+        );
+        if let Some(package) = &manifest.package {
+            package
+                .validate()
+                .with_context(|| format!("{} [package]", path.display()))?;
+        } else {
+            ensure!(
+                manifest.dependencies.is_empty(),
+                "{}: declare dependencies in each workspace member",
+                path.display()
+            );
+        }
         for (section, deps) in [
             ("dependencies", &manifest.dependencies),
             ("patch", &manifest.patch),
@@ -271,6 +307,89 @@ impl Manifest {
             }
         }
         Ok(manifest)
+    }
+}
+
+impl Manifest {
+    /// Additional package manifests cannot redirect the root's sources.
+    pub fn read(dir: &Path) -> Result<Self> {
+        let doc = Document::read(dir)?;
+        ensure!(
+            doc.patch.is_empty() && doc.registries.is_empty(),
+            "[patch] and [registries] are only allowed at the project root ({})",
+            dir.display()
+        );
+        let package = doc.package.with_context(|| {
+            format!(
+                "{}: expected [package], found a nested workspace",
+                dir.join("Coil.toml").display()
+            )
+        })?;
+        Ok(Self {
+            package,
+            dependencies: doc.dependencies,
+        })
+    }
+}
+
+impl Project {
+    pub fn read(root: &Path) -> Result<Self> {
+        let doc = Document::read(root)?;
+        let mut members = BTreeMap::new();
+        if let Some(workspace) = doc.workspace {
+            ensure!(
+                !workspace.members.is_empty(),
+                "Coil.toml: workspace has no members"
+            );
+            for path in workspace.members {
+                ensure!(
+                    path != ".",
+                    "Coil.toml: the workspace root cannot be a member"
+                );
+                let dir = directory(root, &path).context("Coil.toml [workspace] members")?;
+                let manifest = Manifest::read(&dir)?;
+                let name = manifest.package.name.clone();
+                ensure!(
+                    !members.contains_key(&name),
+                    "duplicate workspace package '{name}' at {path}"
+                );
+                members.insert(name, Member { path, manifest });
+            }
+        } else {
+            let package = doc.package.expect("validated package manifest");
+            members.insert(
+                package.name.clone(),
+                Member {
+                    path: ".".into(),
+                    manifest: Manifest {
+                        package,
+                        dependencies: doc.dependencies,
+                    },
+                },
+            );
+        }
+        Ok(Self {
+            members,
+            toolchain: doc.toolchain,
+            patch: doc.patch,
+            registries: doc.registries,
+        })
+    }
+
+    pub fn select(&self, name: Option<&str>) -> Result<&Member> {
+        let choices = || self.members.keys().cloned().collect::<Vec<_>>().join(", ");
+        if let Some(name) = name {
+            return self
+                .members
+                .get(name)
+                .with_context(|| format!("unknown package '{name}' (available: {})", choices()));
+        }
+        ensure!(
+            self.members.len() == 1,
+            "select a workspace package with -p (available: {})",
+            choices()
+        );
+        Ok(self.members.first_key_value().unwrap().1)
     }
 }
 

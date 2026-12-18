@@ -392,3 +392,178 @@ fn an_index_cannot_introduce_local_paths_or_git_fetches() {
         assert!(!root.join(".coil").exists());
     }
 }
+
+fn workspace(root: &Path) {
+    write(
+        root.join("Coil.toml"),
+        "[workspace]\nmembers=['apps/old','apps/new']\n[registries]\nlocal='registry'\n",
+    );
+    for (version, name, dir, dep) in [
+        (1, "legacy", "old", "client"),
+        (2, "current", "new", "parser"),
+    ] {
+        release(root, "registry", "wire", &format!("{version}.0.0"), "");
+        write(
+            root.join(format!("{dep}/Coil.toml")),
+            format!(
+                "[package]\nname='{dep}'\nversion='1.0.0'\n[dependencies]\nwire={{version='{version}',registry='local'}}"
+            ),
+        );
+        write(
+            root.join(format!("{dep}/src/lib.rt")),
+            "pub fn version() -> u8 { wire::version() }",
+        );
+        let app = root.join("apps").join(dir);
+        write(
+            app.join("Coil.toml"),
+            format!(
+                "[package]\nname='{name}'\nversion='1.0.0'\nkind='bin'\ncrate='demo'\n[dependencies]\n{dep}={{path='../../{dep}'}}\n"
+            ),
+        );
+        write(
+            app.join("src/main.rt"),
+            format!("#[unconfined]\nfn main() {{ println!(\"{{}}\", {dep}::version()); }}\n"),
+        );
+    }
+}
+
+#[test]
+fn workspace_uses_a_separate_namespace_for_each_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    workspace(root);
+    let missing = err(root, &["build"]);
+    assert!(
+        missing.contains("-p") && missing.contains("current, legacy"),
+        "{missing}"
+    );
+    assert!(err(root, &["run", "-p", "absent"]).contains("unknown package"));
+    assert!(!root.join("Coil.lock").exists() && !root.join(".coil").exists());
+    ok(root, &["lock"]);
+    let lock = fs::read(root.join("Coil.lock")).unwrap();
+    let before = ok(root, &["tree", "-p", "legacy"]);
+    let after = ok(root, &["tree", "--package", "current"]);
+    assert!(before.contains("wire v1.0.0") && !before.contains("wire v2.0.0"));
+    assert!(after.contains("wire v2.0.0") && !after.contains("wire v1.0.0"));
+    assert_eq!(ok(root, &["tree"]), after + &before);
+    assert!(ok(root, &["why", "wire", "-p", "legacy"]).contains("client -> wire"));
+    assert!(ok(root, &["why", "parser"]).contains("parser v1.0.0"));
+    assert!(err(root, &["tree", "-p", "absent"]).contains("unknown package"));
+    let manifest = root.join("Coil.toml");
+    write(
+        &manifest,
+        fs::read_to_string(&manifest)
+            .unwrap()
+            .replace("'apps/old','apps/new'", "'apps/new','apps/old'"),
+    );
+    ok(root, &["lock"]);
+    assert_eq!(fs::read(root.join("Coil.lock")).unwrap(), lock);
+    let current = root.join("apps/new/Coil.toml");
+    write(
+        &current,
+        fs::read_to_string(&current).unwrap() + "client={path='../../client'}\n",
+    );
+    let error = err(root, &["lock"]);
+    for phrase in [
+        "crate 'wire'",
+        "current -> client -> wire",
+        "current -> parser -> wire",
+    ] {
+        assert!(error.contains(phrase), "{error}");
+    }
+    assert_eq!(fs::read(root.join("Coil.lock")).unwrap(), lock);
+}
+
+#[test]
+fn locked_fetch_only_needs_the_selected_workspace_archives() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    workspace(root);
+    ok(root, &["lock"]);
+    fs::remove_dir_all(root.join(".coil")).unwrap();
+    fs::remove_file(root.join("registry/crates/wire/2.0.0.tar")).unwrap();
+    ok(root, &["fetch", "--locked", "--offline", "-p", "legacy"]);
+    assert_eq!(
+        fs::read_dir(root.join(".coil/archives")).unwrap().count(),
+        1
+    );
+    assert!(err(root, &["fetch", "--locked", "--offline"]).contains("2.0.0.tar"));
+}
+
+#[test]
+fn malformed_or_moved_workspace_members_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    workspace(root);
+    ok(root, &["lock"]);
+    let manifest = root.join("Coil.toml");
+    std::os::unix::fs::symlink(root.join("apps/old"), root.join("link")).unwrap();
+    for (paths, phrase) in [
+        ("", "no members"),
+        ("'apps/new','apps/new'", "duplicate"),
+        ("'link'", "symlinks"),
+        ("'../outside'", "escapes"),
+        ("'.'", "cannot be a member"),
+    ] {
+        write(&manifest, format!("[workspace]\nmembers=[{paths}]"));
+        let message = err(root, &["lock"]);
+        assert!(message.contains(phrase), "{message}");
+    }
+    write(
+        manifest,
+        "[workspace]\nmembers=['apps/old']\n[registries]\nlocal='registry'",
+    );
+    assert!(err(root, &["lock", "--locked"]).contains("stale"));
+}
+
+#[test]
+#[ignore = "requires the bootstrapped Rattle compiler and Bazel's repository cache"]
+fn runs_independent_workspace_binaries_with_the_same_output_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    workspace(root);
+    ok(root, &["lock"]);
+    fs::rename(root.join("registry"), root.join("unavailable")).unwrap();
+    for (package, expected) in [("legacy", "1\n"), ("current", "2\n"), ("legacy", "1\n")] {
+        assert_eq!(
+            ok(
+                root,
+                &["run", "-p", package, "--offline", "--locked", "-j2"]
+            ),
+            expected
+        );
+    }
+    for (package, expected) in [("current", b"2\n"), ("legacy", b"1\n")] {
+        let bin = root.join(".coil/build/bin").join(package);
+        assert_eq!(
+            std::process::Command::new(bin).output().unwrap().stdout,
+            expected
+        );
+    }
+}
+
+#[test]
+fn a_workspace_lock_cannot_assign_two_digests_to_one_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    workspace(root);
+    let parser = root.join("parser/Coil.toml");
+    write(
+        &parser,
+        fs::read_to_string(&parser)
+            .unwrap()
+            .replace("version='2'", "version='1'"),
+    );
+    ok(root, &["lock"]);
+    assert_eq!(
+        fs::read_dir(root.join(".coil/archives")).unwrap().count(),
+        1
+    );
+    let lock = root.join("Coil.lock");
+    let mut text: toml::Value = toml::from_str(&fs::read_to_string(&lock).unwrap()).unwrap();
+    text["program"]["legacy"]["crates"]["wire"]["source"]["registry"]["sha256"] =
+        toml::Value::String("a".repeat(64));
+    write(&lock, toml::to_string(&text).unwrap());
+    let error = err(root, &["fetch", "--locked", "--offline"]);
+    assert!(error.contains("inconsistent archive pins"), "{error}");
+}

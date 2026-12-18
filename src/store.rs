@@ -147,7 +147,7 @@ impl<'a> Store<'a> {
         }
         let manifest = Manifest::read(&self.archive_dir(pin)?)?;
         ensure!(
-            manifest.patch.is_empty() && manifest.registries.is_empty() && node.matches(&manifest),
+            node.matches(&manifest),
             "archive manifest for {node} disagrees with the registry metadata"
         );
         Ok(())

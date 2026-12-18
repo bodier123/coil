@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::git::{Pin, Reference};
 use crate::graph::{Program, Source};
-use crate::manifest::{MAX_DOCUMENT, Manifest, Spec, directory, parse, read_file};
+use crate::manifest::{MAX_DOCUMENT, Manifest, Project, Spec, directory, parse, read_file};
 
 const VERSION: u32 = 1;
 
@@ -22,11 +22,10 @@ pub struct Lock {
 }
 
 impl Lock {
-    pub fn single(program: Program) -> Self {
-        let name = program.crates[&program.root].package.name.clone();
+    pub fn new(programs: BTreeMap<String, Program>) -> Self {
         Self {
             version: VERSION,
-            programs: BTreeMap::from([(name, program)]),
+            programs,
         }
     }
 
@@ -59,11 +58,20 @@ impl Lock {
 
     fn validate(&self) -> Result<()> {
         ensure!(!self.programs.is_empty(), "lock has no programs");
+        let mut archives = BTreeMap::new();
         for (name, program) in &self.programs {
             program.validate()?;
+            for node in program.crates.values() {
+                if let Source::Registry(pin) = &node.source {
+                    let id = (&pin.registry, &node.package.name, &node.package.version);
+                    if let Some(old) = archives.insert(id, pin) {
+                        ensure!(old == pin, "inconsistent archive pins for {node}");
+                    }
+                }
+            }
             let root = &program.crates[&program.root];
             ensure!(
-                root.package.name == *name && root.source == Source::Path(".".into()),
+                root.package.name == *name && matches!(root.source, Source::Path(_)),
                 "incorrect root for '{name}'"
             );
         }
@@ -126,10 +134,17 @@ impl Lock {
     }
 
     /// Queries only need the lock and mutable manifests, even before the first fetch.
-    pub fn check_local(&self, root: &Path) -> Result<()> {
-        let project = Manifest::read(root)?;
-        let patches = project.patch;
-        for program in self.programs.values() {
+    pub fn check_local(&self, root: &Path, project: &Project) -> Result<()> {
+        ensure!(
+            self.programs.keys().eq(project.members.keys()),
+            "Coil.lock is stale for this project; run 'coil lock'"
+        );
+        for (name, program) in &self.programs {
+            let member = &project.members[name];
+            ensure!(
+                program.crates[&program.root].source == Source::Path(member.path.clone()),
+                "Coil.lock is stale for package '{name}'; run 'coil lock'"
+            );
             for node in program.crates.values() {
                 if let Source::Registry(pin) = &node.source {
                     ensure!(
@@ -139,20 +154,20 @@ impl Lock {
                     );
                 }
                 if let Source::Path(dir) = &node.source {
-                    let manifest = Manifest::read(&directory(root, dir)?)?;
+                    let matches = if dir == &member.path {
+                        node.matches(&member.manifest)
+                    } else {
+                        node.matches(&Manifest::read(&directory(root, dir)?)?)
+                    };
                     ensure!(
-                        dir == "." || (manifest.patch.is_empty() && manifest.registries.is_empty()),
-                        "[patch] is only allowed at the project root ({dir})"
-                    );
-                    ensure!(
-                        node.matches(&manifest),
+                        matches,
                         "Coil.lock is stale for {dir}/Coil.toml; run 'coil lock'"
                     );
                 }
                 for (alias, edge) in &node.dependencies {
                     let name = edge.request.name(alias);
                     ensure!(
-                        edge.patch.as_ref() == patches.get(name),
+                        edge.patch.as_ref() == project.patch.get(name),
                         "Coil.lock is stale for patch '{name}'; run 'coil lock'"
                     );
                 }
@@ -165,6 +180,9 @@ impl Lock {
         let mut out = String::new();
         for (name, program) in &self.programs {
             let before = &old.programs[name];
+            if self.programs.len() > 1 && program != before {
+                writeln!(out, "{name}").unwrap();
+            }
             for (id, node) in &program.crates {
                 if let Some(prev) = before.crates.get(id) {
                     if prev.source != node.source || prev.package != node.package {

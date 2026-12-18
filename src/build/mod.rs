@@ -29,6 +29,9 @@ pub enum Task {
 
 #[derive(Args, Default)]
 pub struct Options {
+    /// Workspace package to build, run or test
+    #[arg(short = 'p', long, value_name = "NAME")]
+    pub package: Option<String>,
     /// Optimize the executable at O3
     #[arg(long)]
     pub release: bool,
@@ -212,7 +215,8 @@ pub fn execute(
 
     let file = check_output(&project, &out, &files, &path)?;
     let bin = subdirectory(&build, "bin")?;
-    let executable = bin.join(root);
+    // Workspace members can emit identically named Rattle crates.
+    let executable = bin.join(&program.crates[root].package.name);
     let staged = tempfile::NamedTempFile::new_in(bin)?;
     fs::copy(&file, staged.path())?;
     ensure!(

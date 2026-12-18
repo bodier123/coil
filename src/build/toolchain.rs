@@ -8,7 +8,7 @@ use std::process::Command;
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 
-use crate::manifest::{Manifest, read_file};
+use crate::manifest::{Project, read_file};
 
 pub const REVISION: &str = "3237c1496bb7566637d2bacf51c67d8c984d4e56";
 
@@ -41,7 +41,7 @@ impl Toolchain {
             .canonicalize()
             .context("cannot open COIL_RATTLE")?;
         let module = checkout.join("rattle");
-        let pin = Manifest::read(project)?
+        let pin = Project::read(project)?
             .toolchain
             .map(|t| t.rattle)
             .unwrap_or_else(|| REVISION.to_string());

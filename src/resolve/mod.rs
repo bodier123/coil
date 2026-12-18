@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use crate::git::{Pin, Reference};
 use crate::graph::{Node, Program, Source};
 use crate::lock::Lock;
-use crate::manifest::{Manifest, Package, Request, Spec};
+use crate::manifest::{Manifest, Package, Project, Request, Spec};
 use crate::registry;
 use crate::store::Store;
 
@@ -75,11 +75,6 @@ impl<'a, 'p> Resolver<'a, 'p> {
         }
         let manifest = Manifest::read(&source.directory(self.store)?)
             .with_context(|| format!("reading {source}"))?;
-        ensure!(
-            source == Source::Path(".".into())
-                || (manifest.patch.is_empty() && manifest.registries.is_empty()),
-            "[patch] and [registries] are only allowed at the project root ({source})"
-        );
         if let Source::Git { .. } = &source
             && let Some(lock) = self.previous
         {
@@ -173,20 +168,40 @@ impl<'a, 'p> Resolver<'a, 'p> {
         Ok(preferred)
     }
 
-    pub fn resolve(&mut self) -> Result<Lock> {
-        let manifest = Manifest::read(self.store.root)?;
-        let old = self
-            .previous
-            .and_then(|l| l.programs.get(&manifest.package.name));
-        let root = Candidate {
-            package: manifest.package,
-            source: Source::Path(".".into()),
-            dependencies: manifest.dependencies,
-            yanked: false,
-        };
+    pub fn resolve(&mut self, project: &Project, selected: Option<&str>) -> Result<Lock> {
+        let mut programs = BTreeMap::new();
+        for (name, member) in &project.members {
+            let old = self.previous.and_then(|lock| lock.programs.get(name));
+            // A locked build needs only the selected program's sources.
+            if self.locked && selected.is_some_and(|target| name != target) {
+                programs.insert(
+                    name.clone(),
+                    old.context("missing locked workspace member")?.clone(),
+                );
+                continue;
+            }
+            let root = Rc::new(Candidate {
+                package: member.manifest.package.clone(),
+                source: Source::Path(member.path.clone()),
+                dependencies: member.manifest.dependencies.clone(),
+                yanked: false,
+            });
+            self.exact.insert(root.source.clone(), root.clone());
+            let program = self.program(&root, project, old)?;
+            programs.insert(name.clone(), program);
+        }
+        Ok(Lock::new(programs))
+    }
+
+    fn program(
+        &mut self,
+        root: &Candidate,
+        project: &Project,
+        old: Option<&Program>,
+    ) -> Result<Program> {
         let program = solve::solve(
-            &root,
-            &manifest.patch,
+            root,
+            &project.patch,
             self.update,
             |parent, alias, request, patch| {
                 parent.source.check_request(request)?;
@@ -212,7 +227,7 @@ impl<'a, 'p> Resolver<'a, 'p> {
                         }
                     }
                     Spec::Registry(registry, requirement) => {
-                        let path = manifest.registries.get(registry).with_context(|| {
+                        let path = project.registries.get(registry).with_context(|| {
                             format!(
                                 "registry '{registry}' is not declared in the root [registries]"
                             )
@@ -254,6 +269,6 @@ impl<'a, 'p> Resolver<'a, 'p> {
                 }
             }
         }
-        Ok(Lock::single(program))
+        Ok(program)
     }
 }

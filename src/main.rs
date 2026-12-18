@@ -17,6 +17,7 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::build::{Options, Task};
 use crate::lock::Lock;
+use crate::manifest::Project;
 use crate::resolve::Resolver;
 use crate::store::Store;
 
@@ -51,7 +52,13 @@ enum Command {
         dry_run: bool,
     },
     /// Populate the source cache
-    Fetch(Mode),
+    Fetch {
+        #[command(flatten)]
+        mode: Mode,
+        /// Fetch only one locked workspace member and its dependencies
+        #[arg(short = 'p', long, value_name = "NAME", requires = "locked")]
+        package: Option<String>,
+    },
     /// Refresh a dependency while keeping unrelated pins
     Update {
         name: String,
@@ -90,15 +97,50 @@ enum Command {
         options: Options,
     },
     /// Show dependencies from Coil.lock
-    Tree,
+    Tree {
+        /// Limit the graph to one workspace member
+        #[arg(short = 'p', long, value_name = "NAME")]
+        package: Option<String>,
+    },
     /// Explain why a package is present
-    Why { name: String },
+    Why {
+        name: String,
+        /// Limit the graph to one workspace member
+        #[arg(short = 'p', long, value_name = "NAME")]
+        package: Option<String>,
+    },
 }
 
-fn current(root: &Path, previous: Option<&Lock>) -> Result<()> {
-    previous
-        .context("Coil.lock is missing; run 'coil lock' first")?
-        .check_local(root)
+fn checked_lock(root: &Path) -> Result<(Lock, Project)> {
+    let lock = Lock::read(root)?.context("Coil.lock is missing; run 'coil lock' first")?;
+    let project = Project::read(root)?;
+    lock.check_local(root, &project)?;
+    Ok((lock, project))
+}
+
+fn query(root: &Path, package: Option<&str>, why: Option<&str>) -> Result<ExitCode> {
+    let (lock, project) = checked_lock(root)?;
+    if package.is_some() {
+        project.select(package)?;
+    }
+    let mut text = String::new();
+    for (name, program) in &lock.programs {
+        if package.is_some_and(|selected| name != selected) {
+            continue;
+        }
+        text += &match why {
+            Some(target) => program.why(target),
+            None => program.tree(),
+        };
+    }
+    if let Some(name) = why {
+        ensure!(
+            !text.is_empty(),
+            "no package or crate named '{name}' in the selected programs"
+        );
+    }
+    print!("{text}");
+    Ok(ExitCode::SUCCESS)
 }
 
 fn execute(cli: Cli) -> Result<ExitCode> {
@@ -108,28 +150,8 @@ fn execute(cli: Cli) -> Result<ExitCode> {
         .with_context(|| format!("cannot open {}", cli.directory.display()))?;
     ensure!(root.is_dir(), "{} is not a directory", root.display());
 
-    if matches!(
-        cli.command,
-        Command::Tree
-            | Command::Why { .. }
-            | Command::Lock {
-                mode: Mode { locked: true, .. },
-                ..
-            }
-    ) {
-        let lock = Lock::read(&root)?.context("Coil.lock is missing; run 'coil lock' first")?;
-        lock.check_local(&root)?;
-        for program in lock.programs.values() {
-            match &cli.command {
-                Command::Tree => print!("{}", program.tree()),
-                Command::Why { name } => print!("{}", program.why(name)?),
-                _ => eprintln!("Coil.lock is up to date"),
-            }
-        }
-        return Ok(ExitCode::SUCCESS);
-    }
-
     let mut build = None;
+    let mut fetch = None;
     let (mode, dry_run, update) = match cli.command {
         Command::Build {
             mode,
@@ -156,8 +178,16 @@ fn execute(cli: Cli) -> Result<ExitCode> {
             build = Some(options);
             (mode, false, None)
         }
+        Command::Lock { mode, .. } if mode.locked => {
+            checked_lock(&root)?;
+            eprintln!("Coil.lock is up to date");
+            return Ok(ExitCode::SUCCESS);
+        }
         Command::Lock { mode, dry_run } => (mode, dry_run, None),
-        Command::Fetch(mode) => (mode, false, None),
+        Command::Fetch { mode, package } => {
+            fetch = package;
+            (mode, false, None)
+        }
         Command::Update {
             name,
             dry_run,
@@ -170,7 +200,8 @@ fn execute(cli: Cli) -> Result<ExitCode> {
             dry_run,
             Some(name),
         ),
-        _ => unreachable!(),
+        Command::Tree { package } => return query(&root, package.as_deref(), None),
+        Command::Why { name, package } => return query(&root, package.as_deref(), Some(&name)),
     };
     // Lock the stable directory inode. Replacing Coil.lock changes its inode.
     let guard = File::open(&root)?;
@@ -178,12 +209,23 @@ fn execute(cli: Cli) -> Result<ExitCode> {
         guard.lock().context("cannot lock the project directory")?;
     }
     let previous = Lock::read(&root)?;
+    let project = Project::read(&root)?;
     if mode.locked || update.is_some() {
-        current(&root, previous.as_ref())?;
+        previous
+            .as_ref()
+            .context("Coil.lock is missing; run 'coil lock' first")?
+            .check_local(&root, &project)?;
     }
-    if let Some(options) = &build {
-        options.validate(manifest::Manifest::read(&root)?.package.kind)?;
-    }
+    let selected = if let Some(options) = &build {
+        let package = &project.select(options.package.as_deref())?.manifest.package;
+        options.validate(package.kind)?;
+        Some(package.name.as_str())
+    } else {
+        if fetch.is_some() {
+            project.select(fetch.as_deref())?;
+        }
+        fetch.as_deref()
+    };
     if mode.offline {
         offline::enforce()?;
     }
@@ -194,14 +236,14 @@ fn execute(cli: Cli) -> Result<ExitCode> {
         mode.locked,
         update.as_deref(),
     )?
-    .resolve()?;
+    .resolve(&project, selected)?;
     let changed = previous.as_ref() != Some(&plan);
     ensure!(
         !mode.locked || !changed,
         "Coil.lock disagrees with the pinned manifests"
     );
     if !dry_run {
-        plan.check_local(&root)?;
+        plan.check_local(&root, &Project::read(&root)?)?;
         let contents = changed.then(|| plan.encode()).transpose()?;
         store.publish(&plan)?;
         if let Some(contents) = contents {
@@ -209,7 +251,7 @@ fn execute(cli: Cli) -> Result<ExitCode> {
         }
     }
     if let Some(options) = build {
-        let program = plan.programs.values().next().unwrap();
+        let program = &plan.programs[selected.unwrap()];
         return build::execute(&store, program, options, guard);
     }
     if let Some(name) = update {
