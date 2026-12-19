@@ -368,6 +368,25 @@ fn locked_preferences_belong_to_edges_even_when_the_crate_name_changes() {
 }
 
 #[test]
+fn disjoint_version_ranges_can_still_coexist_after_a_crate_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(
+        root,
+        "current={package='wire',version='2',registry='local'}\nlegacy={package='wire',version='1',registry='local'}",
+    );
+    release(root, "local", "wire", "2.1.0", "");
+    release(root, "local", "wire", "2.0.0", "crate='wire_v2'");
+    release(root, "local", "wire", "1.0.0", "");
+    ok(root, &["lock", "--offline"]);
+    let tree = ok(root, &["tree"]);
+    assert!(
+        tree.contains("wire v1.0.0") && tree.contains("wire v2.0.0"),
+        "{tree}"
+    );
+}
+
+#[test]
 fn a_removed_index_record_does_not_silently_upgrade_a_pin() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

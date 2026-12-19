@@ -102,6 +102,38 @@ impl<F> Search<'_, F>
 where
     F: FnMut(&Node, &str, &Request, Option<&Request>) -> Result<Vec<Rc<Candidate>>>,
 {
+    fn collision_causes(
+        &self,
+        id: &str,
+        first: &Route,
+        second: &Route,
+        request: &Request,
+    ) -> Vec<String> {
+        let (a, left) = first.packages.split_last().unwrap();
+        let (b, right) = second.packages.split_last().unwrap();
+        // If every release of wire ^2 still emits wire and the other
+        // parent needs ^1, retry the parents directly. A release that
+        // changes its crate name could instead let both versions coexist.
+        let can_share = |candidate: &Candidate| {
+            a == b
+                && request
+                    .version
+                    .as_ref()
+                    .is_none_or(|req| req.matches(&candidate.package.version))
+        };
+        let can_move = self
+            .decisions
+            .iter()
+            .filter(|d| &d.package == a || &d.package == b)
+            .flat_map(|d| &d.options)
+            .any(|c| can_share(c) || c.package.emitted() != id);
+        let mut involved: Vec<_> = left.iter().chain(right).cloned().collect();
+        if can_move {
+            involved.extend([a.clone(), b.clone()]);
+        }
+        involved
+    }
+
     fn choose(
         &mut self,
         program: &Program,
@@ -251,12 +283,7 @@ where
                             selected.package.version,
                             selected.source
                         ),
-                        involved: other
-                            .packages
-                            .iter()
-                            .cloned()
-                            .chain(route.packages)
-                            .collect(),
+                        involved: self.collision_causes(&id, other, &route, &request),
                     }
                     .into());
                 }
