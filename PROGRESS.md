@@ -1,8 +1,10 @@
 # Coil on `feature/coil`
 
-`cargo test --locked` passes on Rust 1.89 and stable. A separate run with
-sockets blocked also passed. The installed CLI reproduced the checked-in
-diamond lock and explained both paths to `wire`.
+`cargo test --locked` passes on Rust 1.89 and stable (65 fast tests). The
+1.89 run and both Rattle analysis tests passed with sockets blocked. An
+HTTPS fetch pinned the diamond subdirectories at `be73314`. After the
+branch advanced, `fetch --locked` recovered that commit into an empty
+cache and `update wire --dry-run` showed all three packages moving together.
 
 | Coverage | Where to run it |
 | --- | --- |
@@ -15,15 +17,18 @@ diamond lock and explained both paths to `wire`.
 The solver checks cycles during selection. PubGrub 0.4 accepted a cyclic
 solution with an acyclic release available. The differential test enumerates
 release subsets for 4,000 small graphs, including changes to crate names.
+An extended run passed 200,000 cases. Backtracking directly to the parents
+for disjoint ranges cut a 500-by-500 release fixture from 3.46 s to 24 ms.
 
 The direct driver targets `anthropics/rattle` revision
-`3237c1496bb7566637d2bacf51c67d8c984d4e56`. Both offline analysis tests passed.
+`3237c1496bb7566637d2bacf51c67d8c984d4e56`.
 Compared with the upstream rules, Coil retains proof input tracking and checks
 the full Linux logic once. The diamond's 65 build and 72 test steps agree on
 the ordered dependencies, logic libraries and proof files.
 
 `coil -C examples/diamond build --locked --offline -j2` stopped at missing
-`rattle/build/rattle`. Bootstrap is in stage 1. The executable parts of R4,
+`rattle/build/rattle`. Stage 1 translated all 2,679 MIR batches and the
+skipped items match the upstream list. The executable parts of R4,
 B1–4 and the Rattle test protocol still need the compiler. Next, point
 `COIL_RATTLE` at the checkout, run
 `cargo test --locked -- --ignored --test-threads=1 --nocapture` with sockets
