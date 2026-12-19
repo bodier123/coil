@@ -27,9 +27,13 @@ the full Linux logic once. The diamond's 65 build and 72 test steps agree on
 the ordered dependencies, logic libraries and proof files.
 
 `coil -C examples/diamond build --locked --offline -j2` stopped at missing
-`rattle/build/rattle`. Stage 1 translated all 2,679 MIR batches and the
-skipped items match the upstream list. The executable parts of R4,
-B1–4 and the Rattle test protocol still need the compiler. Next, point
-`COIL_RATTLE` at the checkout, run
-`cargo test --locked -- --ignored --test-threads=1 --nocapture` with sockets
-blocked, compare with the hand-written target, then test a fresh project.
+`rattle/build/rattle`. Bootstrap paused after stage 1. Its skipped and
+uncompiled lists match upstream. With sockets blocked, `build/stage1/bootstrap`
+produced both interfaces for `examples/diamond/wire/src/lib.rt`.
+
+Resume the existing checkout at stage 2. Starting `bootstrap.sh` from the
+top deletes the completed stage. After stages 4 and 5 match, retry the
+build and run `cargo test --locked -- --ignored --test-threads=1 --nocapture`
+with sockets blocked. The executable parts of R4 and B1–4, test harness,
+comparison with the hand-written target and fresh project still need the
+final compiler.
