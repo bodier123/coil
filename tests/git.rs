@@ -146,16 +146,21 @@ fn cache_edits_are_detected_before_manifest_use() {
     assert!(message.contains("SHA-256 mismatch"), "{message}");
 }
 
-#[test]
-fn commit_subdirectory_and_sibling_path_share_a_snapshot() {
-    let project = fixture();
-    let root = project.path();
+fn monorepo(root: &Path) -> std::path::PathBuf {
     let repo = root.join("monorepo");
     fs::create_dir(&repo).unwrap();
     for dir in ["client", "parser", "wire"] {
         fs::rename(root.join(dir), repo.join(dir)).unwrap();
     }
     git(&repo, &["init", "-qb", "main", "--template="]);
+    repo
+}
+
+#[test]
+fn commit_subdirectory_and_sibling_path_share_a_snapshot() {
+    let project = fixture();
+    let root = project.path();
+    let repo = monorepo(root);
     let rev = commit(&repo);
     write(
         root.join("Coil.toml"),
@@ -175,8 +180,48 @@ parser = {{ git = 'file:monorepo', rev = '{rev}', subdir = 'parser' }}
     assert_eq!(fs::read_dir(root.join(".coil/sources")).unwrap().count(), 1);
     assert!(ok(root, &["tree"]).contains(":wire) (*)"));
     assert!(err(root, &["update", "client"]).contains("no moving"));
+    assert!(err(root, &["update", "wire"]).contains("no moving"));
     fs::rename(&repo, root.join("absent")).unwrap();
     ok(root, &["lock", "--offline"]);
+}
+
+#[test]
+fn updating_a_sibling_path_refreshes_only_refs_that_supply_it() {
+    let project = fixture();
+    let root = project.path();
+    let repo = monorepo(root);
+    write(
+        repo.join("other/Coil.toml"),
+        "[package]\nname='other'\nversion='1.0.0'",
+    );
+    let old = commit(&repo);
+    git(&repo, &["tag", "stable"]);
+    write(
+        root.join("Coil.toml"),
+        "
+[package]
+name = 'demo'
+version = '1.0.0'
+[dependencies]
+client = { git = 'file:monorepo', branch = 'main', subdir = 'client' }
+parser = { git = 'file:monorepo', branch = 'main', subdir = 'parser' }
+other = { git = 'file:monorepo', tag = 'stable', subdir = 'other' }
+",
+    );
+    ok(root, &["lock"]);
+    write(repo.join("wire/src/lib.rt"), "pub fn version() -> u8 { 9 }");
+    let new = commit(&repo);
+    git(&repo, &["tag", "-f", "stable"]);
+    let before = snapshot(root);
+    let plan = ok(root, &["update", "wire", "--dry-run"]);
+    assert_eq!(before, snapshot(root));
+    assert_eq!(plan.matches("shares a Git revision with wire").count(), 2);
+    assert!(!plan.contains("other"));
+    assert_eq!(ok(root, &["update", "wire"]), plan);
+    let lock = fs::read_to_string(root.join("Coil.lock")).unwrap();
+    assert_eq!(lock.matches(&new).count(), 3);
+    assert_eq!(lock.matches(&old).count(), 1);
+    ok(root, &["fetch", "--offline", "--locked"]);
 }
 
 #[test]

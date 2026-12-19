@@ -6,7 +6,7 @@ use anyhow::{Result, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::graph::{Edge, Node, Program};
+use crate::graph::{Edge, Node, Program, Source};
 use crate::lock::Lock;
 
 fn print(text: &str) -> Result<()> {
@@ -145,7 +145,13 @@ fn changes<'a>(old: &'a Lock, new: &'a Lock, requested: &str) -> Vec<Change<'a>>
     for (name, program) in &new.programs {
         let before = &old.programs[name];
         let mut incoming = BTreeMap::new();
+        let mut requested_pins = BTreeSet::new();
         for parent in program.crates.values() {
+            if parent.package.name == requested
+                && let Source::Git { pin, .. } = &parent.source
+            {
+                requested_pins.insert(pin);
+            }
             for edge in parent.dependencies.values() {
                 incoming
                     .entry(&edge.to)
@@ -165,6 +171,12 @@ fn changes<'a>(old: &'a Lock, new: &'a Lock, requested: &str) -> Vec<Change<'a>>
             }
             let reason = match next {
                 Some(node) if node.package.name == requested => "requested".to_owned(),
+                Some(Node {
+                    source: Source::Git { pin, .. },
+                    ..
+                }) if requested_pins.contains(pin) => {
+                    format!("shares a Git revision with {requested}")
+                }
                 None => "no longer needed".to_owned(),
                 // Prefer a requirement that actually excludes the old version
                 // over a less restrictive parent that also uses the crate.

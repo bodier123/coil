@@ -87,8 +87,17 @@ impl Lock {
         let mut refresh = Vec::new();
         let mut commits = BTreeMap::new();
         for program in self.programs.values() {
-            for node in program.crates.values() {
-                for edge in node.dependencies.values() {
+            // A sibling path inside a Git repo inherits the referring
+            // package's revision. Stop at the first explicit source choice.
+            let requested = update
+                .map(|name| {
+                    program.paths_to(name, |edge| {
+                        edge.request.path.is_some() && edge.patch.is_none()
+                    })
+                })
+                .unwrap_or_default();
+            for (parent, node) in &program.crates {
+                for (alias, edge) in &node.dependencies {
                     if let Spec::Git(reference, _) = edge.effective().spec()? {
                         let target = &program.crates[&edge.to];
                         let Source::Git { pin, .. } = &target.source else {
@@ -110,7 +119,7 @@ impl Lock {
                                 reference.reference
                             );
                         }
-                        if Some(target.package.name.as_str()) == update
+                        if requested.contains(&(parent.as_str(), alias.as_str()))
                             && reference.reference != pin.commit
                         {
                             refresh.push(reference);

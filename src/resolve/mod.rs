@@ -2,7 +2,7 @@
 mod oracle;
 mod solve;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use anyhow::{Context, Result, ensure};
@@ -35,32 +35,6 @@ impl Candidate {
             yanked: false,
         }
     }
-}
-
-// Resolve the paths to the requested package first. An earlier sibling's
-// flexible requirement must not make its old pin win over a viable update.
-fn update_edges<'a>(old: &'a Program, target: &str) -> BTreeSet<(&'a str, &'a str)> {
-    let mut incoming = BTreeMap::new();
-    let mut pending = Vec::new();
-    for (id, node) in &old.crates {
-        if node.package.name == target {
-            pending.push(id.as_str());
-        }
-        for (alias, edge) in &node.dependencies {
-            incoming
-                .entry(edge.to.as_str())
-                .or_insert_with(Vec::new)
-                .push((id.as_str(), alias.as_str()));
-        }
-    }
-    let mut preferred = BTreeSet::new();
-    while let Some(id) = pending.pop() {
-        for (parent, alias) in incoming.remove(id).unwrap_or_default() {
-            preferred.insert((parent, alias));
-            pending.push(parent);
-        }
-    }
-    preferred
 }
 
 pub struct Resolution {
@@ -237,9 +211,11 @@ impl<'a, 'p> Resolver<'a, 'p> {
         project: &Project,
         old: Option<&Program>,
     ) -> Result<(Program, Option<String>)> {
+        // Resolve paths to the requested package first, so an earlier
+        // sibling with a flexible range cannot block a compatible update.
         let preferred = old
             .zip(self.update)
-            .map(|(old, target)| update_edges(old, target))
+            .map(|(old, target)| old.paths_to(target, |_| true))
             .unwrap_or_default();
         let (program, conflict) = solve::solve(
             root,

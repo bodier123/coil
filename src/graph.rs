@@ -233,6 +233,33 @@ impl Program {
         Ok(())
     }
 
+    /// Walk incoming edges, stopping at an edge when follow returns false.
+    pub fn paths_to(&self, target: &str, follow: impl Fn(&Edge) -> bool) -> BTreeSet<(&str, &str)> {
+        let mut incoming = BTreeMap::new();
+        let mut pending = Vec::new();
+        for (id, node) in &self.crates {
+            if node.package.name == target {
+                pending.push(id.as_str());
+            }
+            for (alias, edge) in &node.dependencies {
+                incoming
+                    .entry(edge.to.as_str())
+                    .or_insert_with(Vec::new)
+                    .push((id.as_str(), alias.as_str()));
+            }
+        }
+        let mut edges = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            for (parent, alias) in incoming.remove(id).unwrap_or_default() {
+                edges.insert((parent, alias));
+                if follow(&self.crates[parent].dependencies[alias]) {
+                    pending.push(parent);
+                }
+            }
+        }
+        edges
+    }
+
     pub fn tree(&self) -> String {
         fn show(
             graph: &Program,
